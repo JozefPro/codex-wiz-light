@@ -99,6 +99,10 @@ final class IntegrationTests: XCTestCase {
         try await eventually { engine.status == .finished }
         engine.receive(event(.submitted, turn: "next"))
         try await eventually { engine.status == .working }
+        engine.receive(event(.stopped))
+        engine.receive(event(.submitted))
+        try await Task.sleep(for: .milliseconds(410))
+        XCTAssertEqual(engine.status, .working)
         engine.setEnabled(false)
         try await eventually { engine.status == .idle }
         engine.receive(event(.stopped, turn: "next"))
@@ -144,29 +148,114 @@ final class IntegrationTests: XCTestCase {
     }
 
     @MainActor
-    func testNoTerminalEventExpiresAndRecoverySurvivesQuit() async throws {
+    func testWorkingSurvivesMultipleCyclesAndLostDimmingReplies() async throws {
+        let lights = RecordingLights()
+        let engine = try controller(lights)
+        await lights.failDimming(2)
+        engine.receive(event(.submitted))
+        try await eventually { await lights.dimAttempts >= 6 }
+        // Exercise several complete periods without a terminal notification.
+        try await Task.sleep(for: .milliseconds(1_200))
+        XCTAssertEqual(engine.status, .working)
+        XCTAssertNil(engine.message)
+        let duringTurn = await lights.commands
+        XCTAssertEqual(duringTurn, ["capture First", "blue First", "blue First", "blue First"])
+
+        engine.receive(event(.stopped))
+        try await eventually { engine.status == .finished }
+        try await eventually { engine.status == .idle }
+        let afterTurn = await lights.commands
+        XCTAssertEqual(afterTurn.suffix(2), ["green First", "restore First"])
+        engine.receive(event(.submitted))
+        engine.receive(event(.stopped))
+        XCTAssertEqual(engine.status, .idle)
+        await engine.shutdown()
+    }
+
+    @MainActor
+    func testOutOfOrderTerminalDoesNotResurrectCancelledTurn() async throws {
+        let lights = RecordingLights()
+        let engine = try controller(lights)
+        engine.receive(event(.interrupted, turn: "cancelled"))
+        engine.receive(event(.submitted, turn: "cancelled"))
+        engine.receive(event(.submitted, turn: "new"))
+        try await eventually { engine.status == .working }
+        engine.receive(event(.stopped, turn: "cancelled"))
+        engine.receive(event(.interrupted, turn: "new"))
+        try await eventually { engine.status == .idle }
+        let commands = await lights.commands
+        XCTAssertEqual(commands, ["capture First", "blue First", "restore First"])
+        await engine.shutdown()
+    }
+
+    @MainActor
+    func testLateInterruptDoesNotShortenConfirmedFinish() async throws {
+        let lights = RecordingLights()
+        let engine = try controller(lights, timing: fastTiming(green: .milliseconds(300)))
+        engine.receive(event(.submitted))
+        try await eventually { engine.status == .working }
+        engine.receive(event(.stopped))
+        try await eventually { engine.status == .finished }
+        engine.receive(event(.interrupted))
+        try await Task.sleep(for: .milliseconds(85))
+        XCTAssertEqual(engine.status, .finished)
+        try await eventually { engine.status == .idle }
+
+        engine.receive(event(.submitted, turn: "racing"))
+        try await eventually { engine.status == .working }
+        engine.receive(event(.stopped, turn: "racing"))
+        engine.receive(event(.interrupted, turn: "racing"))
+        try await eventually { engine.status == .idle }
+        let commands = await lights.commands
+        XCTAssertEqual(commands.filter { $0 == "green First" }.count, 1)
+        await engine.shutdown()
+    }
+
+    @MainActor
+    func testRecoverySurvivesQuit() async throws {
         let lights = RecordingLights()
         let defaults = try testDefaults()
-        var timing = fastTiming()
-        timing.staleTurn = .milliseconds(130)
-        let engine = LightingController(bulbs: lights, defaults: defaults, timing: timing)
+        let engine = LightingController(bulbs: lights, defaults: defaults, timing: fastTiming())
         engine.select(first)
         engine.setEnabled(true)
         engine.receive(event(.submitted))
-        try await eventually { engine.status == .working }
-        try await eventually { engine.status == .idle && engine.message?.contains("no end event") == true }
-        let commandsAfterExpiry = await lights.commands
-        XCTAssertEqual(commandsAfterExpiry, ["capture First", "blue First", "restore First"])
-
-        engine.receive(event(.submitted, turn: "other"))
         try await eventually { engine.status == .working }
         await lights.refuseRestore()
         await engine.shutdown()
         XCTAssertNotNil(defaults.data(forKey: "originalBulbState"))
         await lights.allowRestore()
-        let relaunched = LightingController(bulbs: lights, defaults: defaults, timing: timing)
+        let relaunched = LightingController(bulbs: lights, defaults: defaults, timing: fastTiming())
         try await eventually { defaults.data(forKey: "originalBulbState") == nil }
         await relaunched.shutdown()
+    }
+
+    @MainActor
+    func testEffectSettingsValidatePersistAndRestoreDefaults() async throws {
+        let lights = RecordingLights()
+        let defaults = try testDefaults()
+        let engine = LightingController(bulbs: lights, defaults: defaults)
+        XCTAssertEqual(engine.settings, .defaults)
+        var edited = EffectSettings.defaults
+        edited.workingColor = .init(red: 255, green: 70, blue: 0)
+        edited.workingBrightness = 140
+        edited.pulsePeriod = 4.5
+        edited.finishedBrightness = 7
+        edited.holdSeconds = 45
+        engine.setSettings(edited)
+        XCTAssertEqual(engine.settings.workingBrightness, 100)
+        XCTAssertEqual(engine.settings.finishedBrightness, 10)
+        let relaunched = LightingController(bulbs: lights, defaults: defaults)
+        XCTAssertEqual(relaunched.settings, edited.validated)
+        relaunched.setSettings(.defaults)
+        XCTAssertEqual(LightingController(bulbs: lights, defaults: defaults).settings, .defaults)
+    }
+
+    func testUDPReadAcceptsLateFirstReplyAfterResending() async throws {
+        let original = Pilot(state: true, dimming: 45, temp: 3200)
+        let mock = try MockWiZ(pilot: original, firstPilotReplyDelay: 0.20)
+        let udp = WiZUDP(port: mock.port, requestTimeout: 300)
+        let received = try await udp.request("getPilot", to: "127.0.0.1")
+        XCTAssertEqual(received.pilot, original)
     }
 
     func testMACMismatchPreventsWritesAndRejectedCommandIsReported() async throws {
@@ -264,8 +353,8 @@ final class IntegrationTests: XCTestCase {
     }
 
     private func fastTiming(green: Duration = .milliseconds(170)) -> LightingController.Timing {
-        .init(green: green, settle: .milliseconds(35), pulse: .milliseconds(45), flash: .milliseconds(140),
-              staleTurn: .seconds(5), retryRestore: .milliseconds(350))
+        .init(holdOverride: green, settle: .milliseconds(35), pulseStepOverride: .milliseconds(45),
+              flash: .milliseconds(140), retryWorking: .milliseconds(60), retryRestore: .milliseconds(350))
     }
 
     private func client(_ bulb: MockWiZ) -> WiZClient {

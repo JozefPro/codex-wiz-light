@@ -56,7 +56,15 @@ actor WiZClient: LightControlling {
         let (ip, _) = try await verifiedPilot(bulb)
         try await set(Pilot.color(color, dimming: dimming), to: ip)
         try await Task.sleep(for: .milliseconds(180))
-        let visible = try await udp.request("getPilot", to: ip)
+        let visible: WiZUDP.Fields
+        do {
+            visible = try await udp.request("getPilot", to: ip)
+        } catch WiZError.notFound {
+            // setPilot already returned success, and its target was verified.
+            // A lost readback must not end a confirmed effect early.
+            HookTrace.record("WiZ color readback timed out after acknowledgement")
+            return
+        }
         if let mac = WiZBulb.macAddress(visible.mac), let expected = bulb.mac, mac != expected {
             throw WiZError.changedIdentity
         }
@@ -98,8 +106,14 @@ actor WiZClient: LightControlling {
     }
 
     private func set(_ pilot: Pilot, to ip: String) async throws {
-        let result = try await udp.request("setPilot", to: ip, pilot: pilot)
-        guard result.success == true else { throw WiZError.rejected }
+        do {
+            let result = try await udp.request("setPilot", to: ip, pilot: pilot)
+            guard result.success == true else { throw WiZError.rejected }
+            HookTrace.record("WiZ setPilot acknowledged")
+        } catch {
+            HookTrace.record("WiZ setPilot unacknowledged")
+            throw error
+        }
     }
 
     private func verifiedPilot(_ bulb: WiZBulb) async throws -> (String, Pilot) {

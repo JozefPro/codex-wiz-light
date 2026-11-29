@@ -4,7 +4,7 @@ import Foundation
 
 struct WiZUDP: Sendable {
     var port: UInt16 = 38899
-    var requestTimeout: UInt64 = 550 // milliseconds
+    var requestTimeout: UInt64 = 1_500 // milliseconds
     var discoveryTimeout: UInt64 = 1_400
     var discoveryAddresses: [String]? = nil
 
@@ -55,12 +55,13 @@ struct WiZUDP: Sendable {
         let matches: @Sendable (Packet) -> Bool = {
             $0.ip == ip && $0.reply.method == method && ($0.reply.id == nil || $0.reply.id == id)
         }
-        let firstWindow = max(1, requestTimeout / 2)
-        var packets = try await exchange([(ip, data)], window: firstWindow, broadcast: false, matches: matches)
-        if packets.isEmpty && firstWindow < requestTimeout {
-            packets = try await exchange([(ip, data)], window: requestTimeout - firstWindow, broadcast: false, matches: matches)
+        let resendAfter = max(1, requestTimeout * 3 / 5)
+        let packets = try await exchange([(ip, data)], window: requestTimeout, broadcast: false,
+                                         resendAfter: resendAfter, matches: matches)
+        guard let reply = packets.first?.reply else {
+            HookTrace.record("WiZ reply timed out", detail: method)
+            throw WiZError.notFound
         }
-        guard let reply = packets.first?.reply else { throw WiZError.notFound }
         guard let result = reply.result else { throw WiZError.rejected }
         return result
     }
@@ -83,16 +84,17 @@ struct WiZUDP: Sendable {
     }
 
     private func exchange(_ outgoing: [(String, Data)], window: UInt64, broadcast: Bool,
-                          matches: @escaping @Sendable (Packet) -> Bool) async throws -> [Packet] {
+                          resendAfter: UInt64? = nil, matches: @escaping @Sendable (Packet) -> Bool) async throws -> [Packet] {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(with: Result { try transact(outgoing, window: window, broadcast: broadcast, matches: matches) })
+                continuation.resume(with: Result { try transact(outgoing, window: window, broadcast: broadcast,
+                                                                   resendAfter: resendAfter, matches: matches) })
             }
         }
     }
 
     private func transact(_ outgoing: [(String, Data)], window: UInt64, broadcast: Bool,
-                          matches: (Packet) -> Bool) throws -> [Packet] {
+                          resendAfter: UInt64?, matches: (Packet) -> Bool) throws -> [Packet] {
         let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else { throw Self.networkError() }
         defer { close(fd) }
@@ -107,29 +109,41 @@ struct WiZUDP: Sendable {
                 _ = Self.withSocketAddress(&local) { bind(fd, $0, $1) }
             }
         }
-        var sent = false
-        var sendError: WiZError = .notFound
-        for (ip, data) in outgoing {
-            guard var target = endpoint(ip, port: port) else { continue }
-            let count = Self.withSocketAddress(&target) { address, length in
-                data.withUnsafeBytes { sendto(fd, $0.baseAddress, $0.count, 0, address, length) }
+        func transmit() throws {
+            var sent = false
+            var sendError: WiZError = .notFound
+            for (ip, data) in outgoing {
+                guard var target = endpoint(ip, port: port) else { continue }
+                let count = Self.withSocketAddress(&target) { address, length in
+                    data.withUnsafeBytes { sendto(fd, $0.baseAddress, $0.count, 0, address, length) }
+                }
+                if count == data.count { sent = true }
+                else if Self.networkError() == .denied { sendError = .denied }
             }
-            if count == data.count { sent = true }
-            else if Self.networkError() == .denied { sendError = .denied }
+            guard sent else { throw sendError }
         }
-        guard sent else { throw sendError }
+        try transmit()
 
-        let deadline = DispatchTime.now().uptimeNanoseconds + window * 1_000_000
+        let start = DispatchTime.now().uptimeNanoseconds
+        let deadline = start + window * 1_000_000
+        var resend = resendAfter.map { start + $0 * 1_000_000 }
         let decoder = JSONDecoder()
         var replies = [Packet]()
         var buffer = [UInt8](repeating: 0, count: 8192)
         while DispatchTime.now().uptimeNanoseconds < deadline {
             let now = DispatchTime.now().uptimeNanoseconds
             guard now < deadline else { break }
-            let remaining = Int32((deadline - now + 999_999) / 1_000_000)
+            if let due = resend, now >= due {
+                // Retain the source port so an in-flight reply to the first send
+                // is still accepted after the retry.
+                try? transmit()
+                resend = nil
+            }
+            let nextWake = min(deadline, resend ?? deadline)
+            let remaining = Int32((nextWake - now + 999_999) / 1_000_000)
             var event = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             let ready = poll(&event, 1, remaining)
-            if ready == 0 { break }
+            if ready == 0 { continue }
             if ready < 0 && errno == EINTR { continue }
             guard ready > 0 else { throw Self.networkError() }
             var sender = sockaddr_in()

@@ -6,6 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private let popover = NSPopover()
     private var model: AppModel?
+    private var settingsWindow: NSWindow?
     private var terminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -23,9 +24,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.action = #selector(togglePopover)
         }
         popover.behavior = .transient
-        popover.contentViewController = NSHostingController(rootView: LightPopover(model: model, lighting: model.lighting) {
-            NSApplication.shared.terminate(nil)
-        })
+        popover.contentViewController = NSHostingController(rootView: LightPopover(
+            model: model, lighting: model.lighting, openSettings: { [weak self] in self?.showSettings() },
+            quit: { NSApplication.shared.terminate(nil) }
+        ))
         if !UserDefaults.standard.bool(forKey: "showedSetupPopover") {
             UserDefaults.standard.set(true, forKey: "showedSetupPopover")
             Task { showPopover() }
@@ -48,6 +50,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApplication.shared.activate()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
+    }
+
+    private func showSettings() {
+        guard let model else { return }
+        popover.performClose(nil)
+        if settingsWindow == nil {
+            let content = NSHostingController(rootView: SettingsView(lighting: model.lighting))
+            let window = NSWindow(contentViewController: content)
+            window.styleMask = [.titled, .closable]
+            window.title = "Codex WiZ Light Settings"
+            window.isReleasedWhenClosed = false
+            window.center()
+            settingsWindow = window
+        }
+        NSApplication.shared.activate()
+        settingsWindow?.makeKeyAndOrderFront(nil)
     }
 
     private func installEditingShortcuts() {

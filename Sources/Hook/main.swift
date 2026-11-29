@@ -13,8 +13,19 @@ while let chunk = try? input.read(upToCount: 65_536), !chunk.isEmpty {
         payload.append(chunk)
     }
 }
+let originator = ProcessInfo.processInfo.environment["CODEX_INTERNAL_ORIGINATOR_OVERRIDE"]
+let client: String
+switch originator {
+case "codex_vscode": client = "vscode"
+case "Codex", "codex_work_desktop": client = "desktop"
+default: client = "unidentified client"
+}
 if !oversized, let event = HookEvent.fromCodex(payload) {
-    HookSocketAddress.currentUser.send(event)
+    HookTrace.record("helper received", event: event, detail: client)
+    let sent = HookSocketAddress.currentUser.send(event)
+    HookTrace.record(sent ? "helper sent" : "helper delivery failed", event: event, detail: client)
+} else {
+    HookTrace.record("helper ignored input", detail: client)
 }
 // A neutral result for every hook, including when the listener is closed.
 print("{}")

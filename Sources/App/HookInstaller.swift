@@ -45,7 +45,6 @@ struct HookInstaller: Sendable {
     }
 
     func install() throws {
-        let files = FileManager.default
         var document = try readConfiguration()
         var changed = false
         for kind in HookEvent.Kind.allCases {
@@ -57,13 +56,18 @@ struct HookInstaller: Sendable {
             changed = true
         }
 
+        try updateHelper()
+        if changed { try writeConfiguration(document) }
+    }
+
+    func updateHelper() throws {
+        let files = FileManager.default
         let helper = try Data(contentsOf: bundledHelper)
         try files.createDirectory(at: supportDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         if (try? Data(contentsOf: installedHelper)) != helper {
             try helper.write(to: installedHelper, options: .atomic)
         }
         try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: installedHelper.path)
-        if changed { try writeConfiguration(document) }
     }
 
     func disconnect() throws {

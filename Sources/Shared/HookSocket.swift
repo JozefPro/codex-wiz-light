@@ -37,15 +37,22 @@ struct HookSocketAddress: Sendable {
         }
     }
 
-    func send(_ event: HookEvent) {
+    @discardableResult
+    func send(_ event: HookEvent) -> Bool {
         guard event.isValid, (try? checkDirectory(create: false)) != nil,
-              let payload = try? JSONEncoder().encode(event) else { return }
+              let payload = try? JSONEncoder().encode(event) else { return false }
         let fd = socket(AF_UNIX, SOCK_DGRAM, 0)
-        guard fd >= 0 else { return }
+        guard fd >= 0 else { return false }
         defer { close(fd) }
-        _ = try? withAddress { address, length in
-            payload.withUnsafeBytes { sendto(fd, $0.baseAddress, $0.count, MSG_DONTWAIT, address, length) }
+        for attempt in 0..<4 {
+            let count = try? withAddress { address, length in
+                payload.withUnsafeBytes { sendto(fd, $0.baseAddress, $0.count, MSG_DONTWAIT, address, length) }
+            }
+            if count == payload.count { return true }
+            guard count == -1, [EINTR, EAGAIN, ENOBUFS].contains(errno), attempt < 3 else { return false }
+            usleep(10_000)
         }
+        return false
     }
 
     enum SocketError: LocalizedError {
@@ -105,5 +112,29 @@ final class HookListener {
     deinit {
         unlink(address.socketPath)
         source.cancel()
+    }
+}
+
+
+// Opt in by creating a private diagnostics.log in the listener directory.
+// Never record raw hook input, commands, network addresses, or bulb state.
+enum HookTrace {
+    static func record(_ stage: String, event: HookEvent? = nil, detail: String = "") {
+        let address = HookSocketAddress.currentUser
+        let path = address.directory + "/diagnostics.log"
+        guard access(path, F_OK) == 0, (try? address.checkDirectory(create: false)) != nil else { return }
+        let fd = open(path, O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_uid == getuid(), info.st_mode & S_IFMT == S_IFREG,
+              info.st_mode & 0o077 == 0, info.st_size < 2_000_000 else { return }
+        var line = "\(Date().timeIntervalSince1970) \(stage)"
+        if let event, event.isValid {
+            line += " \(event.kind.rawValue) session=\(event.sessionID) turn=\(event.turnID)"
+        }
+        if !detail.isEmpty { line += " \(detail)" }
+        line += "\n"
+        _ = line.utf8CString.withUnsafeBufferPointer { Darwin.write(fd, $0.baseAddress, $0.count - 1) }
     }
 }

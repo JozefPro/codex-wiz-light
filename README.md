@@ -2,8 +2,8 @@
 
 Codex WiZ Light is a native macOS menu bar app that turns a WiZ color bulb into a status indicator for local Codex conversations.
 
-- **Pulsing blue** while Codex is working. The light stays blue until the last active turn ends.
-- **Steady green** for 30 seconds after the last active turn finishes. A new prompt during the green glow returns the bulb to blue and keeps the original settings for later restoration.
+- **Pulsing blue** while Codex is working. The working effect stays active until the last turn ends. The app retries missed bulb replies while the turn remains active.
+- **Steady green** for 30 seconds after the last active turn finishes. A new prompt during the glow restarts the working effect and keeps the original bulb state for restoration.
 - **Restored light** after the glow, after cancelling the last active turn, or when you turn the feature off or quit. An interruption that ends the last turn restores the bulb without a green signal. When you switch bulbs, the app restores the first before applying an active effect to the new one. It restores power, brightness, and the reported color, temperature, or scene as supported by the bulb. If the bulb is unreachable, the app saves the original state and retries, including on the next launch.
 
 ## Requirements
@@ -40,11 +40,16 @@ The project uses Xcode’s local signing by default. For a public macOS download
 3. Click **Connect to Codex**. In the Codex tab, open **Settings → Hooks** or choose **Review hooks** in the composer. Review and trust the entries that run `codex-light-hook` for `UserPromptSubmit`, `Stop`, and `Interrupt`.
 4. Turn on **Status light** and send a prompt in a local Codex conversation. The popover confirms when it receives a hook event. [Codex hook documentation](https://learn.chatgpt.com/docs/hooks)
 
+## Settings
+
+Choose **Settings…** in the menu bar popover to open a separate window. Set the working color, peak brightness, and time for a full pulse. Set the finished color, brightness, and hold time separately. The default is blue at up to 33% brightness with a 7.8-second pulse, followed by green at 30% brightness for 30 seconds. **Restore Defaults** resets both groups. Settings are saved on this Mac.
+
 ## Troubleshooting
 
 - **Bulb missing or unreachable.** Check its power and network, then check **System Settings → Privacy & Security → Local Network**. In the WiZ app, check **Settings → Security**. The app uses standard local UDP control. WiZ homes configured for **Only verified controls** require an integration that supports the home security key. [WiZ local communication security](https://faq.wizconnected.com/hc/en/7-wiz-v2/faq/548-secure-or-disable-local-network-communication/) · [Apple local network privacy](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)
 - **Waiting for the first hook event.** Check the three hooks are trusted and enabled. If they are missing in an already-open Codex conversation, reopen the client and try a new local conversation.
-- **Blue persists after a Codex error.** Some errors leave a turn without a completion or interruption event. The app expires outstanding turns 30 minutes after their last prompt event. To restore sooner, turn off **Status light**.
+- **Blue persists after a Codex error.** Some errors leave a turn without a completion or interruption hook. The app keeps the turn active until it receives a terminal event. Turn off **Status light** to restore the bulb, or quit and reopen the app to clear stale activity.
+- **VS Code.** The Codex extension in a local VS Code window can run the same trusted user hooks as the desktop app. The VS Code extension host and the desktop app must use the same local Codex home for shared setup. Use **Review hooks** in the VS Code composer when it appears. You can also review trust in Codex desktop or with the Codex CLI’s `/hooks` command for that home. Reload the VS Code window after setup if its app-server is still using old configuration. A remote VS Code extension host cannot reach the Mac’s local Unix socket. Test in a local window when troubleshooting.
 
 ## Data and uninstall
 

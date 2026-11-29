@@ -56,19 +56,38 @@ struct Pilot: Codable, Equatable, Sendable {
 
     private var hasRGB: Bool { (r ?? 0) > 0 || (g ?? 0) > 0 || (b ?? 0) > 0 }
 
-    enum Color: Sendable { case blue, green }
+    struct Color: Codable, Equatable, Sendable {
+        let red: Int
+        let green: Int
+        let blue: Int
+
+        static let blue = Self(red: 0, green: 0, blue: 255)
+        static let green = Self(red: 0, green: 255, blue: 0)
+
+        var valid: Bool {
+            channels.allSatisfy { (0...255).contains($0) } && peak >= 10
+        }
+
+        private var channels: [Int] { [red, green, blue] }
+        private var peak: Int { max(red, green, blue) }
+
+        func resembles(_ expected: Self) -> Bool {
+            guard peak > 0, expected.peak > 0 else { return false }
+            return zip(channels, expected.channels).allSatisfy { actual, target in
+                abs(Double(actual) / Double(peak) - Double(target) / Double(expected.peak)) <= 0.22
+            }
+        }
+    }
 
     static func color(_ color: Color, dimming: Int) -> Pilot {
-        Pilot(state: true, dimming: dimming, r: 0, g: color == .green ? 255 : 0,
-              b: color == .blue ? 255 : 0, c: 0, w: 0)
+        Pilot(state: true, dimming: dimming, r: color.red, g: color.green, b: color.blue, c: 0, w: 0)
     }
 
     func shows(_ color: Color) -> Bool {
         guard state == true, let r, let g, let b else { return false }
-        let primary = color == .green ? g : b
-        let other = color == .green ? b : g
-        return primary > 0 && primary > other && primary > r
+        return Color(red: r, green: g, blue: b).resembles(color)
     }
+
 }
 
 struct LightSnapshot: Codable, Equatable, Sendable {

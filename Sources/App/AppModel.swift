@@ -8,6 +8,7 @@ final class AppModel: ObservableObject {
     private let wifi: WiZClient
     private let installer: HookInstaller
     private var listener: HookListener?
+    private var acceptingEvents = !UserDefaults.standard.bool(forKey: "codexHooksExplicitlyDisconnected")
 
     @Published private(set) var lights: [WiZBulb] = []
     @Published private(set) var findingLights = false
@@ -74,8 +75,11 @@ final class AppModel: ObservableObject {
     }
 
     private func receive(_ event: HookEvent) {
-        // Delivery can prove the connection even when the current configure/refresh task is pending.
-        guard hookStatus != .disconnected || changingHooks else { return }
+        guard acceptingEvents else {
+            HookTrace.record("app ignored event while disconnected", event: event)
+            return
+        }
+        HookTrace.record("app received", event: event)
         if !receivedEvent {
             receivedEvent = true
             UserDefaults.standard.set(true, forKey: "receivedCodexHook")
@@ -114,12 +118,18 @@ final class AppModel: ObservableObject {
                 hookStatus = try await Task.detached(priority: .userInitiated) {
                     if installing == true { try installer.install() }
                     if installing == false { try installer.disconnect() }
-                    return try installer.status()
+                    let status = try installer.status()
+                    if installing == nil && status == .connected { try installer.updateHelper() }
+                    return status
                 }.value
-                if hookStatus == .disconnected {
-                    receivedEvent = false
-                    UserDefaults.standard.removeObject(forKey: "receivedCodexHook")
-                    lighting.resetTurns()
+                if let installing {
+                    acceptingEvents = installing
+                    UserDefaults.standard.set(!installing, forKey: "codexHooksExplicitlyDisconnected")
+                    if !installing {
+                        receivedEvent = false
+                        UserDefaults.standard.removeObject(forKey: "receivedCodexHook")
+                        lighting.resetTurns()
+                    }
                 }
             } catch { hookError = error.localizedDescription }
         }

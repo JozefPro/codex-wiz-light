@@ -6,6 +6,7 @@ struct LightPopover: View {
     @State private var showManualIP = false
     @State private var ipAddress = ""
     @FocusState private var ipFocused: Bool
+    var openSettings: () -> Void
     var quit: () -> Void
 
     var body: some View {
@@ -103,6 +104,7 @@ struct LightPopover: View {
             }
 
             Divider()
+            Button("Settings…", action: openSettings).controlSize(.small)
             Button("Quit Codex WiZ Light", action: quit)
                 .keyboardShortcut("q", modifiers: .command)
                 .controlSize(.small)

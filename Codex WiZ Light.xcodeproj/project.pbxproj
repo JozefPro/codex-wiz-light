@@ -4,6 +4,30 @@
 	classes = {};
 	objectVersion = 56;
 	objects = {
+		000000000000000000000048 /* EffectSettings.swift */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "EffectSettings.swift";
+			sourceTree = "<group>";
+		};
+		000000000000000000000049 /* SettingsView.swift */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "SettingsView.swift";
+			sourceTree = "<group>";
+		};
+		00000000000000000000004A /* EffectSettings.swift in Sources */ = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000048 /* EffectSettings.swift */;
+		};
+		00000000000000000000004B /* SettingsView.swift in Sources */ = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000049 /* SettingsView.swift */;
+		};
+		00000000000000000000004C /* EffectSettings.swift in Sources */ = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000048 /* EffectSettings.swift */;
+		};
 		000000000000000000000001 /* HookEvent.swift */ = {
 			isa = "PBXFileReference";
 			lastKnownFileType = "sourcecode.swift";
@@ -87,6 +111,8 @@
 				000000000000000000000004 /* main.swift */,
 				000000000000000000000005 /* AppModel.swift */,
 				000000000000000000000006 /* LightPopover.swift */,
+				000000000000000000000048 /* EffectSettings.swift */,
+				000000000000000000000049 /* SettingsView.swift */,
 				000000000000000000000007 /* LightingController.swift */,
 				000000000000000000000008 /* WiZModels.swift */,
 				000000000000000000000009 /* WiZUDP.swift */,
@@ -224,6 +250,8 @@
 				000000000000000000000019 /* main.swift in Sources */,
 				00000000000000000000001A /* AppModel.swift in Sources */,
 				00000000000000000000001B /* LightPopover.swift in Sources */,
+				00000000000000000000004A /* EffectSettings.swift in Sources */,
+				00000000000000000000004B /* SettingsView.swift in Sources */,
 				00000000000000000000001C /* LightingController.swift in Sources */,
 				00000000000000000000001D /* WiZModels.swift in Sources */,
 				00000000000000000000001E /* WiZUDP.swift in Sources */,
@@ -296,6 +324,7 @@
 			isa = "PBXSourcesBuildPhase";
 			buildActionMask = 2147483647;
 			files = (
+				00000000000000000000004C /* EffectSettings.swift in Sources */,
 				000000000000000000000028 /* IntegrationTests.swift in Sources */,
 				000000000000000000000029 /* MockWiZ.swift in Sources */,
 				00000000000000000000002A /* LightingController.swift in Sources */,

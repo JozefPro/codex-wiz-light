@@ -10,10 +10,13 @@ final class MockWiZ: @unchecked Sendable {
     private var storedMAC = "aabbccddeeff"
     private var writes = [Pilot]()
     private var acceptsWrites = true
+    private let firstPilotReplyDelay: TimeInterval?
+    private var sentFirstPilot = false
     let port: UInt16
 
-    init(pilot: Pilot) throws {
+    init(pilot: Pilot, firstPilotReplyDelay: TimeInterval? = nil) throws {
         storedPilot = pilot
+        self.firstPilotReplyDelay = firstPilotReplyDelay
         let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else { throw POSIXError(.EIO) }
         var address = sockaddr_in()
@@ -54,6 +57,11 @@ final class MockWiZ: @unchecked Sendable {
         guard count > 0,
               let request = try? JSONSerialization.jsonObject(with: Data(bytes.prefix(count))) as? [String: Any],
               let method = request["method"] as? String else { return }
+        if method == "getPilot", let firstPilotReplyDelay {
+            guard !sentFirstPilot else { return }
+            sentFirstPilot = true
+            Thread.sleep(forTimeInterval: firstPilotReplyDelay)
+        }
         var reply: [String: Any] = ["method": method]
         reply["id"] = request["id"]
         reply["result"] = lock.withLock { response(method, request: request) }
@@ -116,6 +124,8 @@ final class MockWiZ: @unchecked Sendable {
 actor RecordingLights: LightControlling {
     private(set) var commands = [String]()
     private var refusesRestore = false
+    private var dimFailures = 0
+    private(set) var dimAttempts = 0
 
     func capture(_ bulb: WiZBulb, needsColor: Bool) async throws -> LightSnapshot {
         commands.append("capture \(bulb.label)")
@@ -123,10 +133,19 @@ actor RecordingLights: LightControlling {
     }
 
     func show(_ color: Pilot.Color, dimming: Int, on bulb: WiZBulb) async throws {
-        commands.append("\(color) \(bulb.label)")
+        let name = color == .blue ? "blue" : (color == .green ? "green" : "custom")
+        commands.append("\(name) \(bulb.label)")
     }
 
-    func dim(_ brightness: Int, on bulb: WiZBulb) async throws {}
+    func dim(_ brightness: Int, on bulb: WiZBulb) async throws {
+        dimAttempts += 1
+        if dimFailures > 0 {
+            dimFailures -= 1
+            throw WiZError.notFound
+        }
+    }
+
+    func failDimming(_ attempts: Int) { dimFailures = attempts }
 
     func flash(_ bulb: WiZBulb) async throws { commands.append("flash \(bulb.label)") }
 
