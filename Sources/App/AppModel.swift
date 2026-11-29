@@ -1,0 +1,127 @@
+import AppKit
+import Combine
+import Foundation
+
+@MainActor
+final class AppModel: ObservableObject {
+    let lighting: LightingController
+    private let wifi: WiZClient
+    private let installer: HookInstaller
+    private var listener: HookListener?
+
+    @Published private(set) var lights: [WiZBulb] = []
+    @Published private(set) var findingLights = false
+    @Published private(set) var networkMessage: String?
+    @Published private(set) var hookError: String?
+    @Published private(set) var listenerError: String?
+    @Published private(set) var hookStatus: HookInstaller.Status = .disconnected
+    @Published private(set) var changingHooks = false
+    @Published private(set) var receivedEvent = UserDefaults.standard.bool(forKey: "receivedCodexHook")
+
+    init() {
+        let wifi = WiZClient()
+        self.wifi = wifi
+        lighting = LightingController(bulbs: wifi)
+        installer = .forCurrentUser()
+        if let saved = lighting.selected { lights = [saved] }
+        do {
+            listener = try HookListener { [weak self] event in
+                // Reads and callbacks run on the main queue, retaining datagram order.
+                MainActor.assumeIsolated { self?.receive(event) }
+            }
+        } catch { listenerError = error.localizedDescription }
+        refreshHooks()
+    }
+
+    func findLights() {
+        guard !findingLights else { return }
+        findingLights = true
+        networkMessage = nil
+        Task {
+            defer { findingLights = false }
+            do {
+                let found = try await wifi.findLights()
+                updateLights(found, replacing: true)
+                if found.isEmpty {
+                    networkMessage = "No WiZ lights found. Check local communication in the WiZ app, then try Find Lights again or enter a bulb’s IP address."
+                }
+            } catch { networkMessage = error.localizedDescription }
+        }
+    }
+
+    func addLight(at address: String) {
+        guard !findingLights else { return }
+        findingLights = true
+        networkMessage = nil
+        Task {
+            defer { findingLights = false }
+            do {
+                let bulb = try await wifi.inspect(address)
+                updateLights([bulb], replacing: false)
+                lighting.select(lights.first { $0.id == bulb.id } ?? bulb)
+            } catch { networkMessage = error.localizedDescription }
+        }
+    }
+
+    func refreshHooks() { changeHooks(installing: nil) }
+    func connect() { changeHooks(installing: true) }
+    func disconnect() { changeHooks(installing: false) }
+
+    func openLocalNetworkSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func receive(_ event: HookEvent) {
+        // Delivery can prove the connection even when the current configure/refresh task is pending.
+        guard hookStatus != .disconnected || changingHooks else { return }
+        if !receivedEvent {
+            receivedEvent = true
+            UserDefaults.standard.set(true, forKey: "receivedCodexHook")
+        }
+        lighting.receive(event)
+    }
+
+    private func updateLights(_ found: [WiZBulb], replacing: Bool) {
+        var merged = replacing ? [WiZBulb]() : lights
+        for var bulb in found {
+            if let old = lights.first(where: { $0.id == bulb.id }) {
+                bulb.name = bulb.name ?? old.name
+                bulb.supportsColor = bulb.supportsColor ?? old.supportsColor
+            }
+            merged.removeAll { $0.id == bulb.id }
+            merged.append(bulb)
+        }
+        if let selected = lighting.selected {
+            if let updated = merged.first(where: { $0.id == selected.id }) {
+                lighting.select(updated)
+            } else {
+                merged.append(selected)
+            }
+        }
+        lights = merged.sorted { $0.label.localizedStandardCompare($1.label) == .orderedAscending }
+    }
+
+    private func changeHooks(installing: Bool?) {
+        guard !changingHooks else { return }
+        changingHooks = true
+        hookError = nil
+        let installer = self.installer
+        Task {
+            defer { changingHooks = false }
+            do {
+                hookStatus = try await Task.detached(priority: .userInitiated) {
+                    if installing == true { try installer.install() }
+                    if installing == false { try installer.disconnect() }
+                    return try installer.status()
+                }.value
+                if hookStatus == .disconnected {
+                    receivedEvent = false
+                    UserDefaults.standard.removeObject(forKey: "receivedCodexHook")
+                    lighting.resetTurns()
+                }
+            } catch { hookError = error.localizedDescription }
+        }
+    }
+}

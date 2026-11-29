@@ -1,0 +1,34 @@
+# Build products and archives
+.build/
+.build-*/
+build/
+DerivedData/
+dist/
+*.xcarchive
+*.xcresult
+*.dSYM
+*.dSYM.zip
+
+# Local Xcode and Finder state
+xcuserdata/
+*.xcuserstate
+.DS_Store
+
+# Local configuration and signing files
+.codex/
+hooks.json
+Local.xcconfig
+*.local.xcconfig
+*.local.plist
+.env
+.env.*
+!.env.example
+*.p12
+*.p8
+*.pem
+*.key
+*.cer
+*.mobileprovision
+*.provisionprofile
+*.keychain
+*.keychain-db
