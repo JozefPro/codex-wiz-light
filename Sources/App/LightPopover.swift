@@ -1,8 +1,40 @@
 import SwiftUI
 
+@MainActor
+final class PopoverLayout: ObservableObject {
+    @Published private(set) var maximumHeight: CGFloat = 440
+    @Published private(set) var width: CGFloat = 336
+    @Published private(set) var presentation = 0
+
+    func fit(below anchor: CGRect, in visibleFrame: CGRect) {
+        let top = panelTop(below: anchor, in: visibleFrame)
+        let availableHeight = max(1, top - visibleFrame.minY - 8)
+        let availableWidth = max(1, min(336, visibleFrame.width - 16))
+        if maximumHeight != availableHeight { maximumHeight = availableHeight }
+        if width != availableWidth { width = availableWidth }
+    }
+
+    func panelFrame(height requestedHeight: CGFloat, below anchor: CGRect, in visibleFrame: CGRect) -> CGRect {
+        let height = min(max(1, requestedHeight), maximumHeight)
+        let left = min(max(anchor.midX - width / 2, visibleFrame.minX + 8), visibleFrame.maxX - width - 8)
+        return CGRect(x: left, y: panelTop(below: anchor, in: visibleFrame) - height, width: width, height: height)
+    }
+
+    private func panelTop(below anchor: CGRect, in visibleFrame: CGRect) -> CGFloat {
+        // Use the lower edge of the bar and the actual button. They can differ
+        // on a notched display or while an automatically hidden bar is shown.
+        min(anchor.minY, visibleFrame.maxY) - 8
+    }
+
+    func reopen() { presentation += 1 }
+}
+
 struct LightPopover: View {
     @ObservedObject var model: AppModel
     @ObservedObject var lighting: LightingController
+    @ObservedObject var layout: PopoverLayout
+    @State private var headerHeight: CGFloat = 75
+    @State private var contentHeight: CGFloat = 250
     @State private var showManualIP = false
     @State private var ipAddress = ""
     @FocusState private var ipFocused: Bool
@@ -10,6 +42,22 @@ struct LightPopover: View {
     var quit: () -> Void
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+                .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { headerHeight = $0 }
+            ScrollView {
+                controls
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { contentHeight = $0 }
+            }
+            .id(layout.presentation)
+            .defaultScrollAnchor(.top)
+            .frame(height: min(contentHeight, max(1, layout.maximumHeight - headerHeight)))
+        }
+        .frame(width: layout.width, alignment: .leading)
+    }
+
+    private var header: some View {
         VStack(alignment: .leading, spacing: 13) {
             Text("Codex WiZ Light").font(.headline)
                 .accessibilityAddTraits(.isHeader)
@@ -17,6 +65,13 @@ struct LightPopover: View {
             Toggle("Status light", isOn: Binding(get: { lighting.enabled }, set: lighting.setEnabled))
                 .toggleStyle(.switch)
                 .controlSize(.small)
+        }
+        .padding([.top, .horizontal], 15)
+        .padding(.bottom, 13)
+    }
+
+    private var controls: some View {
+        VStack(alignment: .leading, spacing: 13) {
             if lighting.status != .idle {
                 Text(lighting.status.rawValue).foregroundStyle(.secondary).font(.caption)
             }
@@ -109,9 +164,7 @@ struct LightPopover: View {
                 .keyboardShortcut("q", modifiers: .command)
                 .controlSize(.small)
         }
-        .padding(15)
-        .frame(width: 336, alignment: .leading)
-        .fixedSize(horizontal: false, vertical: true)
+        .padding([.horizontal, .bottom], 15)
     }
 
     private func addIP() {

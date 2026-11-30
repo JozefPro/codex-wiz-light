@@ -1,10 +1,18 @@
 import AppKit
 import SwiftUI
 
+private final class StatusPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
-    private let popover = NSPopover()
+    private let popover = StatusPanel(contentRect: NSRect(x: 0, y: 0, width: 336, height: 325),
+                                      styleMask: [.borderless], backing: .buffered, defer: false)
+    private let popoverLayout = PopoverLayout()
+    private var popoverHeight: CGFloat = 325
+    private var dismissMonitor: Any?
     private var model: AppModel?
     private var settingsWindow: NSWindow?
     private var terminating = false
@@ -23,11 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.target = self
             button.action = #selector(togglePopover)
         }
-        popover.behavior = .transient
-        popover.contentViewController = NSHostingController(rootView: LightPopover(
-            model: model, lighting: model.lighting, openSettings: { [weak self] in self?.showSettings() },
-            quit: { NSApplication.shared.terminate(nil) }
-        ))
+        configurePopover(model)
         if !UserDefaults.standard.bool(forKey: "showedSetupPopover") {
             UserDefaults.standard.set(true, forKey: "showedSetupPopover")
             Task { showPopover() }
@@ -39,33 +43,140 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
+    private func configurePopover(_ model: AppModel) {
+        popover.title = "Codex WiZ Light"
+        popover.level = .popUpMenu
+        popover.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        popover.isOpaque = false
+        popover.backgroundColor = .clear
+        popover.hasShadow = true
+        popover.hidesOnDeactivate = false
+        popover.isMovable = false
+
+        let material = NSVisualEffectView()
+        material.material = .popover
+        material.blendingMode = .behindWindow
+        material.state = .active
+        material.wantsLayer = true
+        material.layer?.cornerRadius = 16
+        material.layer?.masksToBounds = true
+
+        let content = LightPopover(
+            model: model, lighting: model.lighting, layout: popoverLayout,
+            openSettings: { [weak self] in self?.showSettings() },
+            quit: { NSApplication.shared.terminate(nil) }
+        )
+        .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { [weak self] height in
+            guard let self, height > 0 else { return }
+            self.popoverHeight = height
+            if self.popover.isVisible { self.positionPopover() }
+        }
+        let hosting = NSHostingView(rootView: content)
+        hosting.sizingOptions = []
+        hosting.translatesAutoresizingMaskIntoConstraints = false
+        material.addSubview(hosting)
+        NSLayoutConstraint.activate([
+            hosting.leadingAnchor.constraint(equalTo: material.leadingAnchor),
+            hosting.trailingAnchor.constraint(equalTo: material.trailingAnchor),
+            hosting.topAnchor.constraint(equalTo: material.topAnchor),
+            hosting.bottomAnchor.constraint(equalTo: material.bottomAnchor)
+        ])
+        popover.contentView = material
+    }
+
     @objc private func togglePopover() {
-        if popover.isShown { popover.performClose(nil) }
+        if popover.isVisible { dismissPopover() }
         else { showPopover() }
     }
 
     private func showPopover() {
-        guard let button = statusItem?.button, !popover.isShown else { return }
+        guard !popover.isVisible, positionPopover() else { return }
         model?.refreshHooks()
+        popoverLayout.reopen()
         NSApplication.shared.activate()
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        popover.contentViewController?.view.window?.makeKey()
+        positionPopover()
+        popover.makeKeyAndOrderFront(nil)
+
+        dismissMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]) { [weak self] event in
+            guard let self else { return event }
+            if event.type == .keyDown {
+                if event.keyCode == 53, event.window === self.popover {
+                    self.dismissPopover()
+                    return nil
+                }
+            } else if let window = event.window,
+                      window !== self.popover, window.parent !== self.popover,
+                      window !== self.statusItem?.button?.window {
+                self.dismissPopover()
+            }
+            return event
+        }
+    }
+
+    private func dismissPopover() {
+        if let dismissMonitor {
+            NSEvent.removeMonitor(dismissMonitor)
+            self.dismissMonitor = nil
+        }
+        popover.orderOut(nil)
+    }
+
+    func applicationDidResignActive(_ notification: Notification) { dismissPopover() }
+
+    func applicationDidChangeScreenParameters(_ notification: Notification) {
+        if popover.isVisible { positionPopover() }
+        if let settingsWindow, settingsWindow.isVisible {
+            fitSettingsWindow(settingsWindow, on: settingsWindow.screen ?? menuScreen)
+        }
+    }
+
+    private var menuScreen: NSScreen? { statusItem?.button?.window?.screen ?? NSScreen.main }
+
+    @discardableResult
+    private func positionPopover() -> Bool {
+        guard let button = statusItem?.button, let window = button.window,
+              let screen = window.screen ?? NSScreen.main else { return false }
+        let anchor = window.convertToScreen(button.convert(button.bounds, to: nil))
+        let visible = screen.visibleFrame
+        popoverLayout.fit(below: anchor, in: visible)
+        let frame = popoverLayout.panelFrame(height: popoverHeight, below: anchor, in: visible)
+        if frame != popover.frame { popover.setFrame(frame, display: popover.isVisible) }
+        return true
     }
 
     private func showSettings() {
         guard let model else { return }
-        popover.performClose(nil)
-        if settingsWindow == nil {
+        dismissPopover()
+        if settingsWindow?.isVisible != true {
             let content = NSHostingController(rootView: SettingsView(lighting: model.lighting))
             let window = NSWindow(contentViewController: content)
-            window.styleMask = [.titled, .closable]
+            window.styleMask = [.titled, .closable, .resizable]
             window.title = "Codex WiZ Light Settings"
             window.isReleasedWhenClosed = false
-            window.center()
+            window.contentMinSize = NSSize(width: 300, height: 180)
+            window.setContentSize(NSSize(width: 420, height: 416))
             settingsWindow = window
+            if let screen = menuScreen {
+                let visible = screen.visibleFrame
+                window.setFrameOrigin(NSPoint(x: visible.midX - window.frame.width / 2,
+                                              y: visible.midY - window.frame.height / 2))
+            }
         }
         NSApplication.shared.activate()
-        settingsWindow?.makeKeyAndOrderFront(nil)
+        if let settingsWindow {
+            fitSettingsWindow(settingsWindow, on: menuScreen)
+            settingsWindow.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    private func fitSettingsWindow(_ window: NSWindow, on screen: NSScreen?) {
+        guard let visible = screen?.visibleFrame.insetBy(dx: 8, dy: 8), !visible.isEmpty else { return }
+        var frame = window.frame
+        frame.size.width = min(frame.width, visible.width)
+        frame.size.height = min(frame.height, visible.height)
+        frame.origin.x = min(max(frame.minX, visible.minX), visible.maxX - frame.width)
+        frame.origin.y = min(max(frame.minY, visible.minY), visible.maxY - frame.height)
+        if frame != window.frame { window.setFrame(frame, display: true) }
     }
 
     private func installEditingShortcuts() {

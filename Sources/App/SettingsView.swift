@@ -25,8 +25,6 @@ struct SettingsView: View {
                 .disabled(lighting.settings == .defaults)
         }
         .formStyle(.grouped)
-        .frame(width: 420)
-        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func setting<Value>(_ path: WritableKeyPath<EffectSettings, Value>) -> Binding<Value> {
