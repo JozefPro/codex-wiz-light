@@ -3,7 +3,7 @@
 Codex WiZ Light is a native macOS menu bar app that turns a WiZ color bulb into a status indicator for local Codex conversations.
 
 - **Pulsing blue** while Codex is working. The working effect stays active until the last turn ends. The app retries missed bulb replies while the turn remains active.
-- **Three bright blue flashes** when Codex requests approval or opens a structured question. The default is one flash per second at 100% peak brightness. The burst interrupts the working pulse, which resumes if a turn is still active. Finishing or cancelling the requesting turn ends its burst early.
+- **Fast blue on/off flashes** at 100% peak brightness by default. A selectable question keeps flashing until you answer. The working light then stays steady for the responding turn. An approval request gives three flashes.
 - **Steady green** for 30 seconds after the last active turn finishes. A new prompt during the glow restarts the working effect and keeps the original bulb state for restoration.
 - **Restored light** after the glow, after cancelling the last active turn, or when you turn the feature off or quit. An interruption that ends the last turn restores the bulb without a green signal. When you switch bulbs, the app restores the first before applying an active effect to the new one. It restores power, brightness, and the reported color, temperature, or scene as supported by the bulb. If the bulb is unreachable, the app saves the original state and retries, including on the next launch.
 
@@ -38,16 +38,37 @@ The project uses Xcode’s local signing by default. For a public macOS download
 
 1. Open **Codex WiZ Light** from Finder and click the lightbulb in the menu bar.
 2. Open **Settings…** and go to **WiZ light**. Click **Find lights**, allow local network access when macOS asks, and choose a light. **Identify light** briefly changes the selected light’s brightness. Expand **Advanced** to see network details or use **Enter IP address…** with the bulb’s local IPv4 address from the WiZ app.
-3. In **Codex connection**, click **Connect to Codex**. In Codex desktop, open **Settings → Hooks** or choose **Review hooks** in the composer. Trust the entries that run `codex-light-hook` for `UserPromptSubmit`, `Stop`, `Interrupt`, `PermissionRequest`, and the `PreToolUse` matcher for `request_user_input`. When upgrading an already connected app, review and trust the newly added entries.
+3. In **Codex connection**, click **Connect to Codex**. Choose **Review hooks** in the desktop or VS Code composer, or open **Settings → Hooks** in Codex desktop. Review and trust the entries that run `codex-light-hook`. Upgrades add a `PreToolUse` entry for `request_user_input_async` and a `PostToolUse` entry for blocking-question answers. Start a fresh local Codex chat after trusting the new entries.
 4. Turn on **Status Light** and send a prompt in a fresh local Codex conversation. **Codex connection** in Settings shows when the app has received an event. [Codex hook documentation](https://learn.chatgpt.com/docs/hooks)
 
 ## Settings
 
 Choose **Settings…** in the menu bar popover to open a separate window. Customize the working and finished effects. The default working pulse is blue at up to 33% brightness with a 7.8-second period, and the default finished glow is green at 30% brightness for 30 seconds.
 
-Under **Needs input**, change the flash color and peak brightness or turn the alerts off. Approval alerts observe Codex’s `PermissionRequest` hook and leave the approval decision to Codex’s normal flow. Structured-question alerts use the `PreToolUse` hook for the built-in `request_user_input` tool in clients that expose it. The alert covers structured questions such as Plan mode’s multiple-choice prompts.
+Under **Needs Input**, change the flash color and peak brightness or turn the alerts off. Approval alerts use `PermissionRequest` and leave the decision to Codex’s normal approval flow. The approval decision is delivered to the client’s App Server connection, so the hook-based approval alert plays a short burst. [Codex App Server approvals](https://learn.chatgpt.com/docs/app-server#approvals)
+
+Selectable questions use `PreToolUse` for both question tools. A matching `PostToolUse` event ends the blocking `request_user_input` alert. A subsequent submission in the same conversation ends an asynchronous `request_user_input_async` alert, including an answer within the original turn. An asynchronous question can remain visible after its original turn ends, so its alert can continue until input arrives. Cancelling its turn or turning off **Status Light** ends the alert. [Codex tool hook documentation](https://learn.chatgpt.com/docs/hooks)
+
+Use **Try** beside **Working**, **Finished**, or **Needs Input** to preview one full pulse, the configured finish hold, or three cycles of the input flash. Previews work with Status Light off and independently of the Codex connection. **Stop Preview** restores the bulb, and a real turn can take over using the same original bulb snapshot.
 
 **Restore Defaults** resets the three effects. Preferences are saved on this Mac, including your existing working and finished settings when you upgrade.
+
+## ChatGPT Work on macOS
+
+Fully local Work can use the same local command hooks as Codex when the desktop runtime loads them. Use the existing **Codex connection** setup and trust the WiZ Light commands in **ChatGPT desktop → Settings → Hooks**. An existing shared configuration needs just one set of hook entries. The **Local Work** row in WiZ Light Settings shows when this launch has received a Work-tagged hook. WiZ Light starts listening at launch and stops on quit. It makes no model or ChatGPT API calls and uses no ChatGPT credits. [Codex hook documentation](https://learn.chatgpt.com/docs/hooks)
+
+| Work hook | Light behavior when delivered |
+| --- | --- |
+| `UserPromptSubmit` | Starts the working pulse. Codex and Work hook deliveries with the same session and turn IDs count as one turn. |
+| `PermissionRequest` or `PreToolUse` for either built-in question tool | Flashes for a tracked turn. |
+| `Interrupt` | Ends the tracked turn. The bulb restores when no other turn is active. |
+| `Stop` | Ends the tracked turn and restores when idle. A pending asynchronous question can continue flashing. Work completion color requires a separate success signal. |
+
+WiZ Light also clears tracked Work turns when ChatGPT desktop exits. Turns missed while WiZ Light is closed are skipped on relaunch. A lost terminal notification while the desktop app stays open has no recovery signal. In that case, turning **Status Light** off restores the bulb.
+
+On desktop version **26.1120.50957**, the hooks delivered live Codex events, but none reached WiZ Light during a user-run fully local Work test. Work’s use of the same installed hook configuration is unconfirmed on that build. The Work paths above were exercised with fixtures. The running desktop session exposed no documented external App Server attachment. The local desktop completion notices carried IDs but lacked an outcome, and the logs lacked matching turn-level start, cancel, and input markers. [App Server protocol](https://learn.chatgpt.com/docs/app-server)
+
+Cloud-orchestrated Work, including Work Cloud using tools on this Mac, does not run user command hooks. Its documented hook route uses workspace-managed MCP callbacks on the cloud coordinator, so WiZ Light does not observe it. [Work admin FAQ](https://learn.chatgpt.com/docs/enterprise/work-admin-faq)
 
 ## Troubleshooting
 
@@ -55,10 +76,11 @@ Under **Needs input**, change the flash color and peak brightness or turn the al
 - **Waiting for an event.** In Codex, check that the hooks are trusted and enabled. If newly added hooks are missing in an already-open conversation, reopen the client and try a new local conversation. Approval alerts require an approval covered by `PermissionRequest`, such as a shell escalation.
 - **Blue persists after a Codex error.** Some errors leave a turn without a completion or interruption hook. The app keeps the turn active until it receives a terminal event. Turn off **Status Light** to restore the bulb, or quit and reopen the app to clear stale activity.
 - **VS Code.** The Codex extension in a local VS Code window can run the same trusted user hooks as the desktop app. The VS Code extension host and the desktop app must use the same local Codex home for shared setup. Use **Review hooks** in the VS Code composer when it appears. You can also review trust in Codex desktop or with the Codex CLI’s `/hooks` command for that home. Reload the VS Code window after setup if its app-server is still using old configuration. A remote VS Code extension host cannot reach the Mac’s local Unix socket. Test in a local window when troubleshooting.
+- **Selectable answers appear without a flash.** Check that the added `^request_user_input_async$` hook is trusted and start a fresh local chat. VS Code can keep an already-open chat’s old hook configuration. The original matcher skipped the asynchronous tool in a live reproduction. A fresh chat delivered the question through the helper, socket, and controller to the physical bulb. The live answer stopped the flash. A separate live shell test verified `PermissionRequest` and the short approval burst.
 
 ## Data and uninstall
 
-The hook helper forwards only the event type, session ID, turn ID, and a request identifier when needed over a private per-user Unix socket. For a structured question, it uses Codex’s tool-use ID. The approval hook supplies no request ID, so the helper hashes the tool name and arguments with the turn identifiers. Identical approval payloads within one turn are treated as the same request. Prompts, replies, transcript paths, and raw tool arguments stay out of the forwarded payload. The app stores your bulb selection, settings, and any pending restoration state in local macOS preferences and sends bulb commands on the local network. [Codex permission hook schema](https://github.com/openai/codex/blob/main/codex-rs/hooks/schema/generated/permission-request.command.input.schema.json)
+The hook helper forwards event types and correlation IDs over a private per-user Unix socket. It tags Work events and distinguishes asynchronous questions. It uses Codex’s tool-use ID for questions and generates a local ID for each submission. The approval hook supplies no request ID, so the helper hashes the tool name and arguments with the turn identifiers. Identical approval payloads within one turn are treated as the same request. Prompts, replies, transcript paths, and raw tool arguments stay out of the forwarded payload. The app stores your bulb selection, settings, and any pending restoration state in local macOS preferences and sends bulb commands on the local network. [Codex permission hook schema](https://github.com/openai/codex/blob/main/codex-rs/hooks/schema/generated/permission-request.command.input.schema.json)
 
 Setup adds entries to `~/.codex/hooks.json` or to `hooks.json` under `CODEX_HOME` if set in the app’s launch environment. Any local Codex client sharing that configuration can trigger the light. The installed helper keeps its original location so existing hook commands and trust settings carry over when you upgrade.
 

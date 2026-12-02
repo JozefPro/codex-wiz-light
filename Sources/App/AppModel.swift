@@ -8,6 +8,7 @@ final class AppModel: ObservableObject {
     private let wifi: WiZClient
     private let installer: HookInstaller
     private var listener: HookListener?
+    private var desktopTermination: AnyCancellable?
     private var acceptingEvents = !UserDefaults.standard.bool(forKey: "codexHooksExplicitlyDisconnected")
 
     @Published private(set) var lights: [WiZBulb] = []
@@ -18,6 +19,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var hookStatus: HookInstaller.Status = .disconnected
     @Published private(set) var changingHooks = false
     @Published private(set) var receivedEvent = UserDefaults.standard.bool(forKey: "receivedCodexHook")
+    @Published private(set) var receivedWorkEvent = false
 
     init() {
         let wifi = WiZClient()
@@ -31,7 +33,23 @@ final class AppModel: ObservableObject {
                 MainActor.assumeIsolated { self?.receive(event) }
             }
         } catch { listenerError = error.localizedDescription }
+        desktopTermination = NSWorkspace.shared.notificationCenter
+            .publisher(for: NSWorkspace.didTerminateApplicationNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] notification in
+                let application = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                if application?.bundleIdentifier == "com.openai.codex" {
+                    self?.lighting.workConnectionEnded()
+                }
+            }
         refreshHooks()
+    }
+
+    func shutdown() async {
+        acceptingEvents = false
+        desktopTermination?.cancel()
+        listener = nil
+        await lighting.shutdown()
     }
 
     func findLights() {
@@ -88,6 +106,7 @@ final class AppModel: ObservableObject {
             return
         }
         HookTrace.record("app received", event: event)
+        if event.source == .work && !receivedWorkEvent { receivedWorkEvent = true }
         if !receivedEvent {
             receivedEvent = true
             UserDefaults.standard.set(true, forKey: "receivedCodexHook")
@@ -134,6 +153,7 @@ final class AppModel: ObservableObject {
                     UserDefaults.standard.set(!installing, forKey: "codexHooksExplicitlyDisconnected")
                     if !installing {
                         receivedEvent = false
+                        receivedWorkEvent = false
                         UserDefaults.standard.removeObject(forKey: "receivedCodexHook")
                         lighting.resetTurns()
                     }

@@ -32,17 +32,38 @@ struct HookInstaller: Sendable {
         case disconnected, partial, connected
     }
 
+    private struct Registration {
+        let kind: HookEvent.Kind
+        let matcher: String?
+
+        func matches(_ group: [String: Any]) -> Bool {
+            matcher == nil || group["matcher"] as? String == matcher
+        }
+    }
+
+    private static let registrations = HookEvent.Kind.allCases.flatMap { kind -> [Registration] in
+        if kind == .question {
+            return [HookEvent.Kind.blockingQuestionTool, HookEvent.Kind.asyncQuestionTool].map {
+                Registration(kind: kind, matcher: "^" + $0 + "$")
+            }
+        }
+        if kind == .questionAnswered {
+            return [Registration(kind: kind, matcher: "^" + HookEvent.Kind.blockingQuestionTool + "$")]
+        }
+        return [Registration(kind: kind, matcher: nil)]
+    }
+
     func status() throws -> Status {
         let document = try readConfiguration()
-        let count = HookEvent.Kind.allCases.count { contains($0, in: document) }
+        let count = Self.registrations.count { contains($0, in: document) }
         if count == 0 { return .disconnected }
-        return count == HookEvent.Kind.allCases.count && FileManager.default.isExecutableFile(atPath: installedHelper.path)
+        return count == Self.registrations.count && FileManager.default.isExecutableFile(atPath: installedHelper.path)
             ? .connected : .partial
     }
 
     func refresh() throws -> Status {
         let document = try readConfiguration()
-        let legacy = HookEvent.Kind.allCases.filter { !$0.requestsInput }
+        let legacy = Self.registrations.filter { !$0.kind.requiresRequestID }
         if legacy.allSatisfy({ contains($0, in: document) }),
            FileManager.default.isExecutableFile(atPath: installedHelper.path) {
             try install(in: document)
@@ -57,11 +78,11 @@ struct HookInstaller: Sendable {
     private func install(in existing: Document) throws {
         var document = existing
         var changed = false
-        for kind in HookEvent.Kind.allCases where !contains(kind, in: document) {
+        for registration in Self.registrations where !contains(registration, in: document) {
             let handler: [String: Any] = ["type": "command", "command": command, "timeout": 3]
             var group: [String: Any] = ["hooks": [handler]]
-            if kind == .question { group["matcher"] = "^" + HookEvent.Kind.questionTool + "$" }
-            document.hooks[kind.rawValue, default: []].append(group)
+            if let matcher = registration.matcher { group["matcher"] = matcher }
+            document.hooks[registration.kind.rawValue, default: []].append(group)
             changed = true
         }
 
@@ -85,10 +106,11 @@ struct HookInstaller: Sendable {
         for kind in HookEvent.Kind.allCases {
             let event = kind.rawValue
             guard let groups = document.hooks[event] else { continue }
+            let registrations = Self.registrations.filter { $0.kind == kind }
             var remainingGroups = [[String: Any]]()
             for var group in groups {
-                if let handlers = group["hooks"] as? [[String: Any]] {
-                    let remainingHandlers = handlers.filter { !owns($0, in: group, for: kind) }
+                if registrations.contains(where: { $0.matches(group) }), let handlers = group["hooks"] as? [[String: Any]] {
+                    let remainingHandlers = handlers.filter { !owns($0) }
                     if remainingHandlers.count != handlers.count {
                         changed = true
                         if remainingHandlers.isEmpty && group.keys.allSatisfy({ $0 == "hooks" || $0 == "matcher" }) {
@@ -107,15 +129,14 @@ struct HookInstaller: Sendable {
         }
     }
 
-    private func contains(_ kind: HookEvent.Kind, in document: Document) -> Bool {
-        document.hooks[kind.rawValue]?.contains { group in
-            (group["hooks"] as? [[String: Any]])?.contains { owns($0, in: group, for: kind) } == true
+    private func contains(_ registration: Registration, in document: Document) -> Bool {
+        document.hooks[registration.kind.rawValue]?.contains { group in
+            registration.matches(group) && (group["hooks"] as? [[String: Any]])?.contains(where: owns) == true
         } == true
     }
 
-    private func owns(_ handler: [String: Any], in group: [String: Any], for kind: HookEvent.Kind) -> Bool {
-        guard handler["type"] as? String == "command", handler["command"] as? String == command else { return false }
-        return kind != .question || group["matcher"] as? String == "^" + HookEvent.Kind.questionTool + "$"
+    private func owns(_ handler: [String: Any]) -> Bool {
+        handler["type"] as? String == "command" && handler["command"] as? String == command
     }
 
     private struct Document {

@@ -123,6 +123,7 @@ final class MockWiZ: @unchecked Sendable {
 
 actor RecordingLights: LightControlling {
     private(set) var commands = [String]()
+    private var refusesCapture = false
     private var refusesRestore = false
     private var dimFailures = 0
     private var dimDelay: Duration?
@@ -132,6 +133,7 @@ actor RecordingLights: LightControlling {
 
     func capture(_ bulb: WiZBulb, needsColor: Bool) async throws -> LightSnapshot {
         commands.append("capture \(bulb.label)")
+        if refusesCapture { throw WiZError.notFound }
         return LightSnapshot(bulb: bulb, pilot: Pilot(state: false, dimming: 55, temp: 2700))
     }
 
@@ -173,5 +175,6 @@ actor RecordingLights: LightControlling {
     }
 
     func refuseRestore() { refusesRestore = true }
+    func refuseCapture() { refusesCapture = true }
     func allowRestore() { refusesRestore = false }
 }

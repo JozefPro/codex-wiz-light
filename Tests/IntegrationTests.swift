@@ -24,6 +24,7 @@ final class IntegrationTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: fixture.root) }
         try fixture.installer.install()
         let listener = try HookListener { event in
+            guard event.sessionID == "session-1" else { return }
             MainActor.assumeIsolated { engine.receive(event) }
         }
         defer { withExtendedLifetime(listener) {} }
@@ -47,6 +48,21 @@ final class IntegrationTests: XCTestCase {
         XCTAssertEqual(mock.commands.filter { $0.shows(.blue) && $0.dimming == 100 }.count, 3)
         XCTAssertEqual(mock.commands.filter { $0.state == false }.count, 3)
 
+        let question = try run(fixture.installer.command, input: [
+            "hook_event_name": "PreToolUse", "session_id": "session-1", "turn_id": "turn-1",
+            "tool_name": "request_user_input_async", "tool_use_id": "call_question", "tool_input": privatePrompt
+        ], originator: "codex_vscode")
+        XCTAssertEqual(question, "{}\n")
+        try await eventually { engine.status == .input }
+        try await eventually { mock.commands.filter { $0.state == false }.count >= 6 }
+        XCTAssertEqual(engine.status, .input)
+        XCTAssertEqual(try run(fixture.installer.command, input: [
+            "hook_event_name": "UserPromptSubmit", "session_id": "session-1", "turn_id": "turn-1"
+        ], originator: "codex_vscode"), "{}\n")
+        try await eventually { engine.status == .working }
+        XCTAssertEqual(mock.commands.filter { $0.shows(.blue) && $0.dimming == 100 }.count, 6)
+        XCTAssertEqual(mock.commands.filter { $0.state == false }.count, 6)
+
         let stop = try run(fixture.installer.command, input: [
             "hook_event_name": "Stop", "session_id": "session-1", "turn_id": "turn-1", "last_assistant_message": privatePrompt
         ])
@@ -69,6 +85,92 @@ final class IntegrationTests: XCTestCase {
         try await eventually { engine.status == .idle }
         XCTAssertEqual(mock.pilot, original)
         XCTAssertEqual(mock.commands.filter { $0.shows(.green) }.count, priorGreenCount)
+        await engine.shutdown()
+    }
+
+    @MainActor
+    func testPreviewsUseConfiguredEffectsWhileStatusLightIsOff() async throws {
+        let original = Pilot(state: false, dimming: 48, sceneId: 0, temp: 3000)
+        let mock = try MockWiZ(pilot: original)
+        let wifi = client(mock)
+        var timing = fastTiming()
+        timing.holdOverride = nil
+        let engine = LightingController(bulbs: wifi, defaults: try testDefaults(), timing: timing)
+        engine.select(try await wifi.inspect("127.0.0.1"))
+        var settings = engine.settings
+        settings.workingBrightness = 60
+        settings.holdSeconds = 1
+        settings.finishedBrightness = 46
+        settings.inputAlertEnabled = false
+        settings.inputAlertBrightness = 85
+        engine.setSettings(settings)
+
+        engine.startPreview(.working)
+        try await eventually { engine.status == .previewing }
+        try await eventually { engine.status == .idle && engine.preview == nil }
+        let dimming = mock.commands.filter { $0.state == nil && $0.temp == nil && $0.dimming != nil }
+        XCTAssertEqual(dimming.map(\.dimming).compactMap { $0 }.max(), 60)
+        XCTAssertLessThanOrEqual(dimming.count, 11)
+        XCTAssertEqual(mock.pilot, original)
+
+        engine.startPreview(.finished)
+        try await eventually { engine.status == .previewing }
+        XCTAssertTrue(mock.pilot.shows(.green))
+        XCTAssertEqual(mock.pilot.dimming, 46)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertNotNil(engine.preview)
+        try await eventually { engine.status == .idle && engine.preview == nil }
+        XCTAssertEqual(mock.pilot, original)
+
+        let previousCount = mock.commands.count
+        engine.startPreview(.input)
+        try await eventually { engine.status == .previewing }
+        try await eventually { engine.status == .idle && engine.preview == nil }
+        let burst = mock.commands.dropFirst(previousCount).prefix(6)
+        XCTAssertEqual(Array(burst), Array(repeating: [Pilot.color(.blue, dimming: 85), Pilot(state: false)], count: 3).flatMap { $0 })
+        XCTAssertEqual(mock.pilot, original)
+        XCTAssertFalse(engine.enabled)
+        await engine.shutdown()
+    }
+
+    @MainActor
+    func testStopPreviewAndLiveTurnKeepTheOriginalSnapshot() async throws {
+        let lights = RecordingLights()
+        let defaults = try testDefaults()
+        let engine = LightingController(bulbs: lights, defaults: defaults, timing: fastTiming(green: .seconds(2)))
+        engine.select(first)
+        engine.setEnabled(true)
+        engine.startPreview(.finished)
+        try await eventually { engine.status == .previewing }
+        engine.stopPreview()
+        try await eventually { engine.status == .idle }
+        XCTAssertNil(defaults.data(forKey: "originalBulbState"))
+
+        engine.startPreview(.input)
+        try await eventually { engine.status == .previewing }
+        let snapshot = try XCTUnwrap(defaults.data(forKey: "originalBulbState"))
+        engine.receive(event(.submitted))
+        try await eventually { engine.status == .working }
+        XCTAssertNil(engine.preview)
+        XCTAssertEqual(defaults.data(forKey: "originalBulbState"), snapshot)
+        engine.receive(event(.interrupted))
+        try await eventually { engine.status == .idle }
+        XCTAssertNil(defaults.data(forKey: "originalBulbState"))
+        let commands = await lights.commands
+        XCTAssertEqual(commands, ["capture First", "green First", "restore First",
+                                  "capture First", defaultBurst[0], "blue First", "restore First"])
+        await engine.shutdown()
+    }
+
+    @MainActor
+    func testUnreachablePreviewEndsWithAShortMessage() async throws {
+        let lights = RecordingLights()
+        let engine = try controller(lights)
+        await lights.refuseCapture()
+        engine.startPreview(.working)
+        try await eventually { engine.preview == nil && engine.previewMessage != nil }
+        XCTAssertEqual(engine.previewMessage, "The WiZ light didn’t answer.")
+        XCTAssertEqual(engine.status, .idle)
         await engine.shutdown()
     }
 
@@ -110,11 +212,47 @@ final class IntegrationTests: XCTestCase {
         try await eventually { engine.status == .input }
         engine.receive(approval)
         engine.receive(question)
+        engine.receive(event(.questionAnswered, request: "wrong"))
+        try await eventually { await lights.alertAttempts == 12 }
+        engine.receive(event(.questionAnswered, request: "two"))
         try await eventually { engine.status == .working }
         engine.receive(event(.interrupted))
         try await eventually { engine.status == .idle }
         let commands = await lights.commands
         XCTAssertEqual(commands, afterFirst + customBurst + customBurst + ["blue First", "restore First"])
+        await engine.shutdown()
+    }
+
+    @MainActor
+    func testAsyncQuestionFlashesUntilInputEvenAfterItsTurnStops() async throws {
+        let lights = RecordingLights()
+        let engine = try controller(lights)
+        let start = event(.submitted, session: "asking", submission: "original")
+        engine.receive(start)
+        try await eventually { engine.status == .working }
+        engine.receive(event(.question, session: "asking", request: "question", mode: .asynchronous))
+        try await eventually { engine.status == .input }
+        engine.receive(start)
+        engine.receive(event(.submitted, session: "other", submission: "other"))
+        engine.receive(event(.stopped, session: "asking"))
+        engine.receive(event(.stopped, session: "other"))
+        try await eventually { await lights.alertAttempts >= 8 }
+        XCTAssertEqual(engine.status, .input)
+
+        engine.receive(event(.submitted, session: "asking", turn: "answer", submission: "answer"))
+        try await eventually { engine.status == .working }
+        let dimAttempts = await lights.dimAttempts
+        let alertAttempts = await lights.alertAttempts
+        try await Task.sleep(for: .milliseconds(200))
+        let laterDimming = await lights.dimAttempts
+        let laterAlerts = await lights.alertAttempts
+        XCTAssertEqual(laterDimming, dimAttempts)
+        XCTAssertEqual(laterAlerts, alertAttempts)
+        engine.receive(event(.interrupted, session: "asking", turn: "answer"))
+        try await eventually { engine.status == .idle }
+        let commands = await lights.commands
+        XCTAssertEqual(commands.filter { $0 == "capture First" }.count, 1)
+        XCTAssertFalse(commands.contains("green First"))
         await engine.shutdown()
     }
 
@@ -168,6 +306,106 @@ final class IntegrationTests: XCTestCase {
         await engine.shutdown()
         commands = await lights.commands
         XCTAssertEqual(commands.suffix(3), ["capture First", "blue First", "restore First"])
+    }
+
+    @MainActor
+    func testWorkHelperStaysNeutralAcrossObserverRelaunch() async throws {
+        let fixture = try configurationFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        try fixture.installer.install()
+        let command = fixture.installer.command
+        let source = "codex_work_desktop"
+        let start = ["hook_event_name": "UserPromptSubmit", "session_id": "work", "turn_id": "missed"]
+        XCTAssertEqual(try run(command, input: start, originator: source), "{}\n")
+
+        let lights = RecordingLights()
+        let engine = try controller(lights)
+        let listener = try HookListener { event in
+            guard event.sessionID == "work" else { return }
+            MainActor.assumeIsolated { engine.receive(event) }
+        }
+        defer { withExtendedLifetime(listener) {} }
+        XCTAssertThrowsError(try HookListener { _ in })
+        XCTAssertEqual(try run(command, input: [
+            "hook_event_name": "Stop", "session_id": "work", "turn_id": "missed"
+        ], originator: source), "{}\n")
+
+        XCTAssertEqual(try run(command, input: [
+            "hook_event_name": "UserPromptSubmit", "session_id": "work", "turn_id": "fresh"
+        ], originator: source), "{}\n")
+        try await eventually { engine.status == .working }
+        XCTAssertEqual(try run(command, input: [
+            "hook_event_name": "PermissionRequest", "session_id": "work", "turn_id": "fresh",
+            "tool_name": "Bash", "tool_input": "fixture"
+        ], originator: source), "{}\n")
+        try await eventually { engine.status == .input }
+        XCTAssertEqual(try run(command, input: [
+            "hook_event_name": "Stop", "session_id": "work", "turn_id": "fresh"
+        ], originator: source), "{}\n")
+        try await eventually { engine.status == .idle }
+        let commands = await lights.commands
+        XCTAssertEqual(commands, ["capture First", "blue First", defaultBurst[0], "restore First"])
+        await engine.shutdown()
+    }
+
+    @MainActor
+    func testWorkHooksShareTurnIdentityAndDoNotConfirmCompletion() async throws {
+        let lights = RecordingLights()
+        let engine = try controller(lights)
+        engine.receive(event(.submitted))
+        engine.receive(event(.submitted, source: .work))
+        try await eventually { engine.status == .working }
+        engine.receive(event(.question, request: "question", source: .work))
+        engine.receive(event(.question, request: "question"))
+        try await eventually { engine.status == .input }
+
+        // A Stop can precede a failure or continuation. The source survives
+        // duplicate deliveries that omit it.
+        engine.receive(event(.stopped))
+        engine.receive(event(.stopped, source: .work))
+        engine.receive(event(.submitted, source: .work))
+        engine.receive(event(.approval, request: "late", source: .work))
+        try await eventually { engine.status == .idle }
+        let commands = await lights.commands
+        XCTAssertEqual(commands, ["capture First", "blue First", defaultBurst[0], "restore First"])
+        await engine.shutdown()
+    }
+
+    @MainActor
+    func testNativeDesktopExitOnlyEndsObservedWorkTurns() async throws {
+        let lights = RecordingLights()
+        let engine = try controller(lights)
+        engine.receive(event(.submitted, session: "work", source: .work))
+        engine.receive(event(.submitted, session: "codex"))
+        try await eventually { engine.status == .working }
+        engine.receive(event(.approval, session: "work", request: "pending", source: .work))
+        try await eventually { engine.status == .input }
+        engine.workConnectionEnded()
+        engine.receive(event(.submitted, session: "work", source: .work))
+        try await eventually { engine.status == .working }
+        engine.receive(event(.stopped, session: "codex"))
+        try await eventually { engine.status == .finished }
+        try await eventually { engine.status == .idle }
+        let commands = await lights.commands
+        XCTAssertEqual(commands, ["capture First", "blue First", defaultBurst[0], "blue First", "green First", "restore First"])
+        await engine.shutdown()
+    }
+
+    @MainActor
+    func testCodexCompletionWhileWorkIsActiveAndWorkCancellation() async throws {
+        let lights = RecordingLights()
+        let engine = try controller(lights)
+        engine.receive(event(.submitted, session: "codex"))
+        engine.receive(event(.submitted, session: "work", source: .work))
+        try await eventually { engine.status == .working }
+        engine.receive(event(.stopped, session: "codex"))
+        try await Task.sleep(for: .milliseconds(85))
+        XCTAssertEqual(engine.status, .working)
+        engine.receive(event(.interrupted, session: "work", source: .work))
+        try await eventually { engine.status == .idle }
+        let commands = await lights.commands
+        XCTAssertEqual(commands, ["capture First", "blue First", "restore First"])
+        await engine.shutdown()
     }
 
     @MainActor
@@ -456,6 +694,11 @@ final class IntegrationTests: XCTestCase {
         })
         let otherHandler: [String: Any] = ["type": "command", "command": "/usr/bin/true"]
         events["PermissionRequest"] = [["matcher": "Bash", "hooks": [otherHandler]]]
+        let blockingQuestion: [String: Any] = [
+            "matcher": "^request_user_input$", "hooks": [["type": "command", "command": originalCommand, "timeout": 3]]
+        ]
+        let otherQuestion: [String: Any] = ["matcher": "Bash", "hooks": [otherHandler]]
+        events["PreToolUse"] = [blockingQuestion, otherQuestion]
         let config = try JSONSerialization.data(withJSONObject: ["hooks": events])
         try config.write(to: installer.configuration)
         try installer.updateHelper()
@@ -470,7 +713,11 @@ final class IntegrationTests: XCTestCase {
                            events[kind.rawValue]?.map(NSDictionary.init(dictionary:)))
         }
         XCTAssertEqual(installed["PermissionRequest"]?.count, 2)
-        XCTAssertEqual(installed["PreToolUse"]?.first?["matcher"] as? String, "^request_user_input$")
+        XCTAssertEqual(installed["PreToolUse"]?.map { $0["matcher"] as? String },
+                       ["^request_user_input$", "Bash", "^request_user_input_async$"])
+        XCTAssertEqual(installed["PreToolUse"]?.prefix(2).map(NSDictionary.init(dictionary:)),
+                       events["PreToolUse"]?.map(NSDictionary.init(dictionary:)))
+        XCTAssertEqual(installed["PostToolUse"]?.first?["matcher"] as? String, "^request_user_input$")
         try installer.install()
         XCTAssertEqual(try installer.status(), .connected)
         XCTAssertEqual(try Data(contentsOf: installer.configuration), upgraded)
@@ -478,7 +725,8 @@ final class IntegrationTests: XCTestCase {
         XCTAssertEqual(try installer.refresh(), .disconnected)
         XCTAssertEqual(try installer.status(), .disconnected)
         let cleaned = try JSONSerialization.jsonObject(with: Data(contentsOf: installer.configuration)) as? NSDictionary
-        XCTAssertEqual(cleaned, ["hooks": ["PermissionRequest": events["PermissionRequest"]!]] as NSDictionary)
+        XCTAssertEqual(cleaned, ["hooks": ["PermissionRequest": events["PermissionRequest"]!,
+                                          "PreToolUse": [otherQuestion]]] as NSDictionary)
         XCTAssertFalse(FileManager.default.fileExists(atPath: installer.installedHelper.path))
     }
 
@@ -488,6 +736,12 @@ final class IntegrationTests: XCTestCase {
         let bytes = try JSONEncoder().encode(event)
         let forwarded = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: String])
         XCTAssertEqual(forwarded, ["kind": "Interrupt", "sessionID": "session", "turnID": "turn"])
+        let work = try XCTUnwrap(HookEvent.fromCodex(content, originator: "codex_work_desktop"))
+        XCTAssertEqual(work.source, .work)
+        XCTAssertEqual(work.turn, event.turn)
+        let workFields = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(work)) as? [String: String])
+        XCTAssertEqual(workFields, forwarded.merging(["source": "work"]) { _, new in new })
+        XCTAssertEqual(HookEvent.fromCodex(content, originator: "unrecognized"), event)
         XCTAssertNil(HookEvent.fromCodex(Data(#"{"hook_event_name":"UserPromptSubmit","session_id":"session","turn_id":"turn","agent_id":"child"}"#.utf8)))
         XCTAssertNil(HookEvent.fromCodex(Data("{}".utf8)))
 
@@ -503,6 +757,10 @@ final class IntegrationTests: XCTestCase {
         let question = #"{"hook_event_name":"PreToolUse","session_id":"session","turn_id":"turn","tool_name":"request_user_input","tool_use_id":"call_123","tool_input":{"questions":["private"]}}"#
         XCTAssertEqual(HookEvent.fromCodex(Data(question.utf8)),
                        self.event(.question, turn: "turn", request: "call_123"))
+        XCTAssertEqual(HookEvent.fromCodex(Data(question.replacingOccurrences(of: "request_user_input", with: "request_user_input_async").utf8)),
+                       self.event(.question, turn: "turn", request: "call_123", mode: .asynchronous))
+        XCTAssertEqual(HookEvent.fromCodex(Data(question.replacingOccurrences(of: "PreToolUse", with: "PostToolUse").utf8)),
+                       self.event(.questionAnswered, turn: "turn", request: "call_123"))
         XCTAssertNil(HookEvent.fromCodex(Data(question.replacingOccurrences(of: "request_user_input", with: "Bash").utf8)))
     }
 
@@ -529,8 +787,10 @@ final class IntegrationTests: XCTestCase {
     }
 
     private func event(_ kind: HookEvent.Kind, session: String = "session", turn: String = "turn",
-                       request: String? = nil) -> HookEvent {
-        HookEvent(kind: kind, sessionID: session, turnID: turn, requestID: request)
+                       request: String? = nil, source: HookEvent.Source? = nil, mode: HookEvent.QuestionMode? = nil,
+                       submission: String? = nil) -> HookEvent {
+        HookEvent(kind: kind, sessionID: session, turnID: turn, requestID: request, source: source,
+                  questionMode: mode, submissionID: submission)
     }
 
     private func testDefaults() throws -> UserDefaults {
@@ -558,12 +818,17 @@ final class IntegrationTests: XCTestCase {
         return (root, installer)
     }
 
-    private func run(_ command: String, input payload: [String: String]) throws -> String {
+    private func run(_ command: String, input payload: [String: String], originator: String? = nil) throws -> String {
         let process = Process()
         let input = Pipe()
         let output = Pipe()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = ["-c", command]
+        if let originator {
+            var environment = ProcessInfo.processInfo.environment
+            environment["CODEX_INTERNAL_ORIGINATOR_OVERRIDE"] = originator
+            process.environment = environment
+        }
         process.standardInput = input
         process.standardOutput = output
         try process.run()

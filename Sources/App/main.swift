@@ -201,7 +201,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !terminating else { return .terminateLater }
         terminating = true
         Task {
-            await model.lighting.shutdown()
+            await model.shutdown()
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater

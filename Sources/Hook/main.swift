@@ -17,10 +17,11 @@ let originator = ProcessInfo.processInfo.environment["CODEX_INTERNAL_ORIGINATOR_
 let client: String
 switch originator {
 case "codex_vscode": client = "vscode"
-case "Codex", "codex_work_desktop": client = "desktop"
+case "Codex": client = "desktop"
+case "codex_work_desktop": client = "work"
 default: client = "unidentified client"
 }
-if !oversized, let event = HookEvent.fromCodex(payload) {
+if !oversized, let event = HookEvent.fromCodex(payload, originator: originator, submissionID: UUID().uuidString) {
     HookTrace.record("helper received", event: event, detail: client)
     let sent = HookSocketAddress.currentUser.send(event)
     HookTrace.record(sent ? "helper sent" : "helper delivery failed", event: event, detail: client)

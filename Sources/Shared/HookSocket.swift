@@ -132,6 +132,8 @@ enum HookTrace {
         var line = "\(Date().timeIntervalSince1970) \(stage)"
         if let event, event.isValid {
             line += " \(event.kind.rawValue) session=\(event.sessionID) turn=\(event.turnID)"
+            if let requestID = event.requestID { line += " request=\(requestID)" }
+            if let submissionID = event.submissionID { line += " submission=\(submissionID)" }
         }
         if !detail.isEmpty { line += " \(detail)" }
         line += "\n"

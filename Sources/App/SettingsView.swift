@@ -13,22 +13,25 @@ struct SettingsView: View {
         Form {
             lightsSection
             codexSection
-            Section("Working") {
+            if let issue = lighting.previewMessage {
+                Text(issue).font(.caption).foregroundStyle(.secondary)
+            }
+            Section {
                 ColorPicker("Color", selection: color(\.workingColor), supportsOpacity: false)
                 Stepper("Peak brightness · \(lighting.settings.workingBrightness)%", value: setting(\.workingBrightness),
                         in: EffectSettings.brightnessRange)
                 Slider(value: setting(\.pulsePeriod), in: EffectSettings.pulseRange, step: 0.1) {
                     Text("Pulse period · \(lighting.settings.pulsePeriod, format: .number.precision(.fractionLength(1))) s")
                 }
-            }
-            Section("Finished") {
+            } header: { previewHeader("Working", kind: .working) }
+            Section {
                 ColorPicker("Color", selection: color(\.finishedColor), supportsOpacity: false)
                 Stepper("Brightness · \(lighting.settings.finishedBrightness)%", value: setting(\.finishedBrightness),
                         in: EffectSettings.brightnessRange)
                 Stepper("Hold time · \(lighting.settings.holdSeconds) s", value: setting(\.holdSeconds),
                         in: EffectSettings.holdRange)
-            }
-            Section("Needs input") {
+            } header: { previewHeader("Finished", kind: .finished) }
+            Section {
                 Toggle("Flash for approvals and structured questions", isOn: setting(\.inputAlertEnabled))
                 Group {
                     ColorPicker("Color", selection: color(\.inputAlertColor), supportsOpacity: false)
@@ -36,11 +39,26 @@ struct SettingsView: View {
                             in: EffectSettings.brightnessRange)
                 }
                 .disabled(!lighting.settings.inputAlertEnabled)
-            }
+            } header: { previewHeader("Needs Input", kind: .input) }
             Button("Restore Defaults") { lighting.setSettings(.defaults) }
                 .disabled(lighting.settings == .defaults)
         }
         .formStyle(.grouped)
+    }
+
+    private func previewHeader(_ title: String, kind: LightingController.Preview.Kind) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            if lighting.preview?.kind == kind {
+                Button("Stop Preview", action: lighting.stopPreview)
+            } else {
+                Button("Try") { lighting.startPreview(kind) }
+                    .accessibilityLabel("Try \(title)")
+                    .disabled(!lighting.canPreview)
+            }
+        }
+        .controlSize(.small)
     }
 
     private var lightsSection: some View {
@@ -105,7 +123,8 @@ struct SettingsView: View {
                     .disabled(model.changingHooks || model.listenerError != nil)
             } else {
                 Text(model.receivedEvent ? "Received a Codex hook event" : "Waiting for the first Codex hook event")
-                Text("In Codex desktop, open Settings → Hooks or choose Review hooks in the composer. Review and trust the codex-light-hook entries, including any new entries after an upgrade.")
+                LabeledContent("Local Work", value: model.receivedWorkEvent ? "Hook received" : "Waiting for a hook")
+                Text("Choose Review hooks in the Codex composer, or open Settings → Hooks in Codex desktop. Review and trust the codex-light-hook entries, including any new question hooks after an upgrade.")
                     .foregroundStyle(.secondary).font(.caption)
                 Link("Codex hook trust guide", destination: URL(string: "https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks")!)
                     .font(.caption)
