@@ -1,6 +1,7 @@
 import Darwin
 import Dispatch
 import Foundation
+import os
 
 struct WiZUDP: Sendable {
     var port: UInt16 = 38899
@@ -85,16 +86,24 @@ struct WiZUDP: Sendable {
 
     private func exchange(_ outgoing: [(String, Data)], window: UInt64, broadcast: Bool,
                           resendAfter: UInt64? = nil, matches: @escaping @Sendable (Packet) -> Bool) async throws -> [Packet] {
-        try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(with: Result { try transact(outgoing, window: window, broadcast: broadcast,
-                                                                   resendAfter: resendAfter, matches: matches) })
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    continuation.resume(with: Result {
+                        try transact(outgoing, window: window, broadcast: broadcast, resendAfter: resendAfter,
+                                     cancelled: cancelled, matches: matches)
+                    })
+                }
             }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
         }
     }
 
     private func transact(_ outgoing: [(String, Data)], window: UInt64, broadcast: Bool,
-                          resendAfter: UInt64?, matches: (Packet) -> Bool) throws -> [Packet] {
+                          resendAfter: UInt64?, cancelled: OSAllocatedUnfairLock<Bool>,
+                          matches: (Packet) -> Bool) throws -> [Packet] {
         let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else { throw Self.networkError() }
         defer { close(fd) }
@@ -113,9 +122,13 @@ struct WiZUDP: Sendable {
             var sent = false
             var sendError: WiZError = .notFound
             for (ip, data) in outgoing {
-                guard var target = endpoint(ip, port: port) else { continue }
-                let count = Self.withSocketAddress(&target) { address, length in
-                    data.withUnsafeBytes { sendto(fd, $0.baseAddress, $0.count, 0, address, length) }
+                guard let target = endpoint(ip, port: port) else { continue }
+                let count = try cancelled.withLock { cancelled in
+                    if cancelled { throw CancellationError() }
+                    var target = target
+                    return Self.withSocketAddress(&target) { address, length in
+                        data.withUnsafeBytes { sendto(fd, $0.baseAddress, $0.count, MSG_DONTWAIT, address, length) }
+                    }
                 }
                 if count == data.count { sent = true }
                 else if Self.networkError() == .denied { sendError = .denied }
@@ -131,6 +144,7 @@ struct WiZUDP: Sendable {
         var replies = [Packet]()
         var buffer = [UInt8](repeating: 0, count: 8192)
         while DispatchTime.now().uptimeNanoseconds < deadline {
+            if cancelled.withLock({ $0 }) { throw CancellationError() }
             let now = DispatchTime.now().uptimeNanoseconds
             guard now < deadline else { break }
             if let due = resend, now >= due {
@@ -142,7 +156,7 @@ struct WiZUDP: Sendable {
             let nextWake = min(deadline, resend ?? deadline)
             let remaining = Int32((nextWake - now + 999_999) / 1_000_000)
             var event = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let ready = poll(&event, 1, remaining)
+            let ready = poll(&event, 1, min(remaining, 25))
             if ready == 0 { continue }
             if ready < 0 && errno == EINTR { continue }
             guard ready > 0 else { throw Self.networkError() }

@@ -33,148 +33,43 @@ struct LightPopover: View {
     @ObservedObject var model: AppModel
     @ObservedObject var lighting: LightingController
     @ObservedObject var layout: PopoverLayout
-    @State private var headerHeight: CGFloat = 75
-    @State private var contentHeight: CGFloat = 250
-    @State private var showManualIP = false
-    @State private var ipAddress = ""
-    @FocusState private var ipFocused: Bool
+    @State private var contentHeight: CGFloat = 135
     var openSettings: () -> Void
     var quit: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            header
-                .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { headerHeight = $0 }
-            ScrollView {
-                controls
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { contentHeight = $0 }
-            }
-            .id(layout.presentation)
-            .defaultScrollAnchor(.top)
-            .frame(height: min(contentHeight, max(1, layout.maximumHeight - headerHeight)))
-        }
-        .frame(width: layout.width, alignment: .leading)
-    }
-
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            Text("Codex WiZ Light").font(.headline)
-                .accessibilityAddTraits(.isHeader)
-
-            Toggle("Status light", isOn: Binding(get: { lighting.enabled }, set: lighting.setEnabled))
-                .toggleStyle(.switch)
-                .controlSize(.small)
-        }
-        .padding([.top, .horizontal], 15)
-        .padding(.bottom, 13)
-    }
-
-    private var controls: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            if lighting.status != .idle {
-                Text(lighting.status.rawValue).foregroundStyle(.secondary).font(.caption)
-            }
-            if let issue = lighting.message {
-                Label(issue, systemImage: "exclamationmark.circle").foregroundStyle(.primary).font(.caption)
-                if lighting.status == .restoring || lighting.enabled {
-                    Button("Retry light", action: lighting.retry).controlSize(.small)
-                }
-            }
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 8) {
-                Picker("WiZ bulb", selection: Binding(get: { lighting.selected?.id ?? "" }, set: { id in
-                    lighting.select(model.lights.first { $0.id == id })
-                })) {
-                    Text("Select a light").tag("")
-                    ForEach(model.lights) { bulb in
-                        Text(optionLabel(bulb)).tag(bulb.id)
-                    }
-                }
-                .pickerStyle(.menu)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                Toggle("Status Light", isOn: Binding(get: { lighting.enabled }, set: lighting.setEnabled))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                Text(statusLine).font(.caption).foregroundStyle(.secondary)
                 if let bulb = lighting.selected {
-                    Text(bulb.detail).foregroundStyle(.secondary).font(.caption)
+                    Label(model.displayName(for: bulb), systemImage: "lightbulb").font(.callout)
                 }
-                HStack(spacing: 8) {
-                    Button("Find lights", action: model.findLights)
-                    Button("Identify light", action: lighting.identify)
-                        .disabled(!lighting.canIdentify)
-                    if model.findingLights {
-                        ProgressView().controlSize(.small).accessibilityLabel("Contacting lights")
-                    }
-                }.controlSize(.small)
-                .disabled(model.findingLights)
-
-                if showManualIP {
-                    HStack {
-                        TextField("Bulb IP address", text: $ipAddress, prompt: Text("192.168.1.20"))
-                            .focused($ipFocused)
-                            .onSubmit(addIP)
-                        Button("Add", action: addIP)
-                            .disabled(ipAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.findingLights)
-                        Button("Cancel") { showManualIP = false }
-                    }.controlSize(.small)
-                } else {
-                    Button("Enter IP address…") {
-                        showManualIP = true
-                        ipFocused = true
-                    }.buttonStyle(.link).disabled(model.findingLights)
-                }
-                if let issue = model.networkMessage {
-                    Text(issue).foregroundStyle(.secondary).font(.caption)
-                    Button("Open Local Network settings", action: model.openLocalNetworkSettings)
-                        .buttonStyle(.link).font(.caption)
-                }
+                Divider()
+                Button("Settings…", action: openSettings).controlSize(.small)
+                Button("Quit Codex WiZ Light", action: quit)
+                    .keyboardShortcut("q", modifiers: .command)
+                    .controlSize(.small)
             }
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 7) {
-                if let listenerError = model.listenerError {
-                    Label(listenerError, systemImage: "exclamationmark.circle").font(.caption)
-                }
-                if model.hookStatus == .connected {
-                    let status = model.receivedEvent ? "Received a Codex hook event" : "Waiting for the first Codex hook event"
-                    Label(status, systemImage: model.receivedEvent ? "checkmark.circle" : "clock")
-                        .font(.callout)
-                    if !model.receivedEvent {
-                        Text("In ChatGPT’s Codex tab, open Settings → Hooks, or choose Review hooks in the composer. Trust the Codex WiZ Light hooks and send a prompt.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    Button("Disconnect from Codex", action: model.disconnect).controlSize(.small)
-                        .disabled(model.changingHooks)
-                } else {
-                    Button(model.hookStatus == .partial ? "Repair Codex connection" : "Connect to Codex", action: model.connect)
-                        .controlSize(.small).disabled(model.changingHooks || model.listenerError != nil)
-                    if model.hookStatus == .partial {
-                        Button("Disconnect from Codex", action: model.disconnect).controlSize(.small)
-                            .disabled(model.changingHooks)
-                    }
-                }
-                if let issue = model.hookError {
-                    Text(issue).foregroundStyle(.secondary).font(.caption)
-                }
-            }
-
-            Divider()
-            Button("Settings…", action: openSettings).controlSize(.small)
-            Button("Quit Codex WiZ Light", action: quit)
-                .keyboardShortcut("q", modifiers: .command)
-                .controlSize(.small)
+            .padding(15)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { contentHeight = $0 }
         }
-        .padding([.horizontal, .bottom], 15)
+        .id(layout.presentation)
+        .defaultScrollAnchor(.top)
+        .frame(width: layout.width, height: min(contentHeight, layout.maximumHeight))
     }
 
-    private func addIP() {
-        if !ipAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { model.addLight(at: ipAddress) }
-    }
-
-    private func optionLabel(_ bulb: WiZBulb) -> String {
-        if model.lights.filter({ $0.label == bulb.label }).count > 1 {
-            return "\(bulb.label) (\(bulb.address))"
-        }
-        return bulb.label
+    private var statusLine: String {
+        if lighting.status == .restoring { return lighting.status.rawValue }
+        if lighting.selected == nil { return "Open Settings to set up a WiZ light." }
+        if lighting.message != nil || model.listenerError != nil { return "Open Settings to check the connection." }
+        if lighting.status != .idle { return lighting.status.rawValue }
+        if !lighting.enabled { return "Status light is off" }
+        if model.hookStatus != .connected { return "Connect to Codex in Settings." }
+        if !model.receivedEvent { return "Waiting for Codex" }
+        return lighting.status.rawValue
     }
 }

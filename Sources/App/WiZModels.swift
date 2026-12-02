@@ -100,6 +100,7 @@ protocol LightControlling: Sendable {
     func show(_ color: Pilot.Color, dimming: Int, on bulb: WiZBulb) async throws
     func dim(_ brightness: Int, on bulb: WiZBulb) async throws
     func flash(_ bulb: WiZBulb) async throws
+    func setAlert(_ color: Pilot.Color?, brightness: Int, on bulb: WiZBulb) async throws
     func restore(_ snapshot: LightSnapshot) async throws
 }
 

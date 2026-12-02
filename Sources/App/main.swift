@@ -148,13 +148,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let model else { return }
         dismissPopover()
         if settingsWindow?.isVisible != true {
-            let content = NSHostingController(rootView: SettingsView(lighting: model.lighting))
+            let content = NSHostingController(rootView: SettingsView(model: model, lighting: model.lighting))
             let window = NSWindow(contentViewController: content)
             window.styleMask = [.titled, .closable, .resizable]
             window.title = "Codex WiZ Light Settings"
             window.isReleasedWhenClosed = false
             window.contentMinSize = NSSize(width: 300, height: 180)
-            window.setContentSize(NSSize(width: 420, height: 416))
+            window.setContentSize(NSSize(width: 460, height: 620))
             settingsWindow = window
             if let screen = menuScreen {
                 let visible = screen.visibleFrame

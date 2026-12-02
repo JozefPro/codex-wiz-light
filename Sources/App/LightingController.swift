@@ -8,6 +8,7 @@ final class LightingController: ObservableObject {
         var settle = Duration.milliseconds(350)
         var pulseStepOverride: Duration?
         var flash = Duration.milliseconds(850)
+        var alertStep = Duration.milliseconds(500)
         var retryWorking = Duration.seconds(2)
         var retryRestore = Duration.seconds(8)
     }
@@ -15,6 +16,7 @@ final class LightingController: ObservableObject {
     enum Status: String {
         case idle = "Ready"
         case working = "Codex is working"
+        case input = "Codex needs input"
         case finished = "Reply finished"
         case identifying = "Identifying light…"
         case restoring = "Restoring light…"
@@ -27,7 +29,7 @@ final class LightingController: ObservableObject {
     @Published private(set) var settings: EffectSettings
 
     private enum Effect: Equatable {
-        case working, finished(UUID), identify(UUID)
+        case working, alert(UUID), finished(UUID), identify(UUID)
 
         var isIdentification: Bool {
             if case .identify = self { return true }
@@ -39,13 +41,21 @@ final class LightingController: ObservableObject {
         let id = UUID()
         let readyAt: ContinuousClock.Instant
     }
+    private struct InputAlert {
+        let turn: HookEvent.Turn
+        let id = UUID()
+    }
 
     private let bulbs: any LightControlling
     private let defaults: UserDefaults
     private let timing: Timing
     private let clock = ContinuousClock()
     private let recoveryKey = "originalBulbState"
-    private var active = Set<HookEvent.Turn>()
+    private var active = [HookEvent.Turn: Set<String>]()
+    private var alerts = [InputAlert]()
+    private var alertStart: ContinuousClock.Instant?
+    private var alertPhase = 0
+    private var effectWrite: Task<Void, Error>?
     private var terminalTurns = Set<HookEvent.Turn>()
     private var recentTerminals = [HookEvent.Turn]()
     private var completion: Completion?
@@ -92,6 +102,7 @@ final class LightingController: ObservableObject {
             if original != nil { releaseReason = "bulb changed" }
             completion = nil
             identification = nil
+            alerts.removeAll()
             retry()
         }
     }
@@ -103,6 +114,7 @@ final class LightingController: ObservableObject {
         if !enabled && original != nil { releaseReason = "disabled" }
         completion = nil
         identification = nil
+        alerts.removeAll()
         retry()
     }
 
@@ -113,6 +125,10 @@ final class LightingController: ObservableObject {
             || next.workingBrightness != settings.workingBrightness || next.pulsePeriod != settings.pulsePeriod
         settings = next
         defaults.set(try? JSONEncoder().encode(next), forKey: "effectSettings")
+        if !next.inputAlertEnabled && !alerts.isEmpty {
+            alerts.removeAll()
+            retry()
+        }
         if workingChanged && desired == .working {
             applied = nil
             retry()
@@ -135,38 +151,48 @@ final class LightingController: ObservableObject {
     func resetTurns(reason: String = "disconnected") {
         if original != nil { releaseReason = reason }
         active.removeAll()
+        alerts.removeAll()
         completion = nil
         identification = nil
         wake()
     }
 
     func receive(_ event: HookEvent) {
-        guard !shuttingDown else { return }
+        guard !shuttingDown, event.isValid else { return }
         HookTrace.record("controller received", event: event)
         switch event.kind {
         case .submitted:
-            guard !terminalTurns.contains(event.turn), active.insert(event.turn).inserted else { return }
+            guard !terminalTurns.contains(event.turn), active[event.turn] == nil else { return }
+            active[event.turn] = []
             completion = nil
             if enabled { identification = nil }
             retry()
+        case .approval, .question:
+            guard let requestID = event.requestID, active[event.turn] != nil,
+                  active[event.turn]?.insert(event.kind.rawValue + ":" + requestID).inserted == true,
+                  enabled, settings.inputAlertEnabled, selected != nil else { return }
+            alerts.append(InputAlert(turn: event.turn))
+            wake()
         case .stopped:
             rememberTerminal(event.turn)
-            guard active.remove(event.turn) != nil else { return }
+            guard active.removeValue(forKey: event.turn) != nil else { return }
+            alerts.removeAll { $0.turn == event.turn }
             if active.isEmpty && enabled && selected != nil {
                 completion = Completion(turn: event.turn, readyAt: clock.now.advanced(by: timing.settle))
             }
             wake()
         case .interrupted:
             rememberTerminal(event.turn)
-            let wasActive = active.remove(event.turn) != nil
+            let wasActive = active.removeValue(forKey: event.turn) != nil
+            alerts.removeAll { $0.turn == event.turn }
             let finishingTurnWasInterrupted = completion.map {
                 $0.turn == event.turn && clock.now < $0.readyAt
             } ?? false
             if finishingTurnWasInterrupted || (wasActive && active.isEmpty) {
                 idleRestoreReason = "last turn interrupted"
                 completion = nil
-                wake()
             }
+            if wasActive || finishingTurnWasInterrupted { wake() }
         }
     }
 
@@ -190,12 +216,14 @@ final class LightingController: ObservableObject {
         guard !shuttingDown, selected != nil else { return nil }
         if let identification { return .identify(identification) }
         guard enabled else { return nil }
+        if let alert = alerts.first { return .alert(alert.id) }
         if !active.isEmpty { return .working }
         if let completion { return .finished(completion.id) }
         return nil
     }
 
     private func wake() {
+        if applied != desired { effectWrite?.cancel() }
         timer?.cancel()
         timerGeneration += 1
         pending = true
@@ -244,21 +272,36 @@ final class LightingController: ObservableObject {
         do {
             if original == nil {
                 let snapshot = try await bulbs.capture(bulb, needsColor: !effect.isIdentification)
-                guard desired == effect, selected?.id == bulb.id else { pending = true; return }
+                guard let next = desired, selected?.id == bulb.id,
+                      next == effect || (!effect.isIdentification && !next.isIdentification) else {
+                    pending = true
+                    return
+                }
                 // Record the snapshot before the first packet that can change the light.
                 defaults.set(try JSONEncoder().encode(snapshot), forKey: recoveryKey)
                 original = snapshot
+                guard next == effect else { pending = true; return }
             }
             guard let original else { return }
             applied = effect
             switch effect {
             case .working:
-                try await bulbs.show(settings.workingColor, dimming: settings.workingBrightness(at: 0), on: original.bulb)
+                let color = settings.workingColor
+                let brightness = settings.workingBrightness(at: 0)
+                try await performWrite { [bulbs] in
+                    try await bulbs.show(color, dimming: brightness, on: original.bulb)
+                }
+                guard desired == effect, applied == effect else { return }
                 pulseStart = clock.now
                 retryWorkingAfter = nil
                 message = nil
                 status = .working
                 HookTrace.record("working effect acknowledged")
+            case .alert:
+                retryWorkingAfter = nil
+                alertStart = clock.now
+                alertPhase = 0
+                try await advanceAlert(effect, on: original.bulb)
             case .finished:
                 let finished = settings
                 try await bulbs.show(finished.finishedColor, dimming: finished.finishedBrightness, on: original.bulb)
@@ -300,7 +343,18 @@ final class LightingController: ObservableObject {
             switch effect {
             case .working:
                 let brightness = settings.workingBrightness(at: pulseSlot(at: clock.now) % 12)
-                try await bulbs.dim(brightness, on: original.bulb)
+                try await performWrite { [bulbs] in try await bulbs.dim(brightness, on: original.bulb) }
+            case .alert:
+                guard let alertStart else { return }
+                let next = alertStart.advanced(by: timing.alertStep * alertPhase)
+                // Another request can wake the worker before this frame is due.
+                guard clock.now >= next else { schedule(at: next); return }
+                if alertPhase == 6 {
+                    alerts.removeFirst()
+                    pending = true
+                    return
+                }
+                try await advanceAlert(effect, on: original.bulb)
             case .finished:
                 if let finishedUntil, clock.now >= finishedUntil {
                     idleRestoreReason = "completion hold elapsed"
@@ -322,10 +376,30 @@ final class LightingController: ObservableObject {
         }
     }
 
+    private func advanceAlert(_ effect: Effect, on bulb: WiZBulb) async throws {
+        let color = alertPhase.isMultiple(of: 2) ? settings.inputAlertColor : nil
+        let brightness = settings.inputAlertBrightness
+        try await performWrite { [bulbs] in try await bulbs.setAlert(color, brightness: brightness, on: bulb) }
+        guard desired == effect else { return }
+        status = .input
+        message = nil
+        alertPhase += 1
+        if alertPhase == 1 { HookTrace.record("input alert acknowledged") }
+    }
+
+    private func performWrite(_ operation: @escaping @Sendable () async throws -> Void) async throws {
+        let write = Task(operation: operation)
+        effectWrite = write
+        defer { effectWrite = nil }
+        try await write.value
+    }
+
     private func scheduleNext(for effect: Effect) {
         switch effect {
         case .working:
             if let pulseStart { schedule(at: pulseStart.advanced(by: pulseStep * (pulseSlot(at: clock.now) + 1))) }
+        case .alert:
+            if let alertStart { schedule(at: alertStart.advanced(by: timing.alertStep * alertPhase)) }
         case .finished:
             if let finishedUntil { schedule(at: finishedUntil) }
         case .identify:
@@ -334,8 +408,17 @@ final class LightingController: ObservableObject {
     }
 
     private func effectFailed(_ effect: Effect, on bulb: WiZBulb, error: Error) {
-        HookTrace.record("effect command failed", detail: effect == .working ? "working" : "finished or identify")
+        if error is CancellationError {
+            pending = true
+            return
+        }
+        HookTrace.record("effect command failed")
         guard selected?.id == bulb.id, releaseReason == nil, desired == effect else {
+            pending = true
+            return
+        }
+        if case .alert = effect {
+            alerts.removeFirst()
             pending = true
             return
         }
@@ -367,7 +450,7 @@ final class LightingController: ObservableObject {
             HookTrace.record("restore acknowledged", detail: reason)
             // A prompt may arrive while the UDP restore is already in flight.
             // Keep the original snapshot across that handoff on the same bulb.
-            if releaseReason != nil || desired != .working || selected?.id != snapshot.bulb.id {
+            if releaseReason != nil || !enabled || active.isEmpty || selected?.id != snapshot.bulb.id {
                 original = nil
                 defaults.removeObject(forKey: recoveryKey)
             }
@@ -378,7 +461,8 @@ final class LightingController: ObservableObject {
             pending = true
         } catch {
             HookTrace.record("restore failed", detail: reason)
-            message = "Couldn’t restore \(snapshot.bulb.label). \(error.localizedDescription)"
+            let name = snapshot.bulb.name ?? "the selected WiZ light"
+            message = "Couldn’t restore \(name). \(error.localizedDescription)"
             restoreAttempts += 1
             if shuttingDown {
                 pending = restoreAttempts < 2

@@ -44,7 +44,7 @@ final class AppModel: ObservableObject {
                 let found = try await wifi.findLights()
                 updateLights(found, replacing: true)
                 if found.isEmpty {
-                    networkMessage = "No WiZ lights found. Check local communication in the WiZ app, then try Find Lights again or enter a bulb’s IP address."
+                    networkMessage = "No WiZ lights found. Check local communication in the WiZ app, then try Find lights again or enter an IP address under Advanced."
                 }
             } catch { networkMessage = error.localizedDescription }
         }
@@ -72,6 +72,14 @@ final class AppModel: ObservableObject {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    func displayName(for bulb: WiZBulb) -> String {
+        let matching = lights.filter { $0.name == bulb.name }
+        guard matching.count > 1, let index = matching.firstIndex(where: { $0.id == bulb.id }) else {
+            return bulb.name ?? "WiZ light"
+        }
+        return "\(bulb.name ?? "WiZ light") \(index + 1)"
     }
 
     private func receive(_ event: HookEvent) {
@@ -118,9 +126,8 @@ final class AppModel: ObservableObject {
                 hookStatus = try await Task.detached(priority: .userInitiated) {
                     if installing == true { try installer.install() }
                     if installing == false { try installer.disconnect() }
-                    let status = try installer.status()
-                    if installing == nil && status == .connected { try installer.updateHelper() }
-                    return status
+                    if installing == nil { return try installer.refresh() }
+                    return try installer.status()
                 }.value
                 if let installing {
                     acceptingEvents = installing

@@ -83,6 +83,12 @@ actor WiZClient: LightControlling {
         try await set(Pilot(state: true, dimming: brightness), to: ip)
     }
 
+    func setAlert(_ color: Pilot.Color?, brightness: Int, on bulb: WiZBulb) async throws {
+        let (ip, _) = try await verifiedPilot(bulb)
+        let pilot = color.map { Pilot.color($0, dimming: brightness) } ?? Pilot(state: false)
+        try await set(pilot, to: ip)
+    }
+
     func restore(_ snapshot: LightSnapshot) async throws {
         let (ip, _) = try await verifiedPilot(snapshot.bulb)
         let original = snapshot.pilot

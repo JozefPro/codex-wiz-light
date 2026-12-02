@@ -34,25 +34,34 @@ struct HookInstaller: Sendable {
 
     func status() throws -> Status {
         let document = try readConfiguration()
-        let count = HookEvent.Kind.allCases.count { kind in
-            document.hooks[kind.rawValue]?.contains { group in
-                (group["hooks"] as? [[String: Any]])?.contains(where: owns) == true
-            } == true
-        }
+        let count = HookEvent.Kind.allCases.count { contains($0, in: document) }
         if count == 0 { return .disconnected }
         return count == HookEvent.Kind.allCases.count && FileManager.default.isExecutableFile(atPath: installedHelper.path)
             ? .connected : .partial
     }
 
+    func refresh() throws -> Status {
+        let document = try readConfiguration()
+        let legacy = HookEvent.Kind.allCases.filter { !$0.requestsInput }
+        if legacy.allSatisfy({ contains($0, in: document) }),
+           FileManager.default.isExecutableFile(atPath: installedHelper.path) {
+            try install(in: document)
+        }
+        return try status()
+    }
+
     func install() throws {
-        var document = try readConfiguration()
+        try install(in: readConfiguration())
+    }
+
+    private func install(in existing: Document) throws {
+        var document = existing
         var changed = false
-        for kind in HookEvent.Kind.allCases {
-            var groups = document.hooks[kind.rawValue] ?? []
-            guard !groups.contains(where: { ($0["hooks"] as? [[String: Any]])?.contains(where: owns) == true }) else { continue }
+        for kind in HookEvent.Kind.allCases where !contains(kind, in: document) {
             let handler: [String: Any] = ["type": "command", "command": command, "timeout": 3]
-            groups.append(["hooks": [handler]])
-            document.hooks[kind.rawValue] = groups
+            var group: [String: Any] = ["hooks": [handler]]
+            if kind == .question { group["matcher"] = "^" + HookEvent.Kind.questionTool + "$" }
+            document.hooks[kind.rawValue, default: []].append(group)
             changed = true
         }
 
@@ -79,10 +88,12 @@ struct HookInstaller: Sendable {
             var remainingGroups = [[String: Any]]()
             for var group in groups {
                 if let handlers = group["hooks"] as? [[String: Any]] {
-                    let remainingHandlers = handlers.filter { !owns($0) }
+                    let remainingHandlers = handlers.filter { !owns($0, in: group, for: kind) }
                     if remainingHandlers.count != handlers.count {
                         changed = true
-                        if remainingHandlers.isEmpty && group.count == 1 { continue }
+                        if remainingHandlers.isEmpty && group.keys.allSatisfy({ $0 == "hooks" || $0 == "matcher" }) {
+                            continue
+                        }
                         group["hooks"] = remainingHandlers
                     }
                 }
@@ -96,8 +107,15 @@ struct HookInstaller: Sendable {
         }
     }
 
-    private func owns(_ handler: [String: Any]) -> Bool {
-        handler["type"] as? String == "command" && handler["command"] as? String == command
+    private func contains(_ kind: HookEvent.Kind, in document: Document) -> Bool {
+        document.hooks[kind.rawValue]?.contains { group in
+            (group["hooks"] as? [[String: Any]])?.contains { owns($0, in: group, for: kind) } == true
+        } == true
+    }
+
+    private func owns(_ handler: [String: Any], in group: [String: Any], for kind: HookEvent.Kind) -> Bool {
+        guard handler["type"] as? String == "command", handler["command"] as? String == command else { return false }
+        return kind != .question || group["matcher"] as? String == "^" + HookEvent.Kind.questionTool + "$"
     }
 
     private struct Document {

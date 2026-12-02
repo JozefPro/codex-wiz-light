@@ -125,7 +125,10 @@ actor RecordingLights: LightControlling {
     private(set) var commands = [String]()
     private var refusesRestore = false
     private var dimFailures = 0
+    private var dimDelay: Duration?
     private(set) var dimAttempts = 0
+    private(set) var alertAttempts = 0
+    private var alertDelay: Duration?
 
     func capture(_ bulb: WiZBulb, needsColor: Bool) async throws -> LightSnapshot {
         commands.append("capture \(bulb.label)")
@@ -139,6 +142,7 @@ actor RecordingLights: LightControlling {
 
     func dim(_ brightness: Int, on bulb: WiZBulb) async throws {
         dimAttempts += 1
+        if let dimDelay { try await Task.sleep(for: dimDelay) }
         if dimFailures > 0 {
             dimFailures -= 1
             throw WiZError.notFound
@@ -146,8 +150,22 @@ actor RecordingLights: LightControlling {
     }
 
     func failDimming(_ attempts: Int) { dimFailures = attempts }
+    func delayDimming(_ delay: Duration?) { dimDelay = delay }
 
     func flash(_ bulb: WiZBulb) async throws { commands.append("flash \(bulb.label)") }
+
+    func setAlert(_ color: Pilot.Color?, brightness: Int, on bulb: WiZBulb) async throws {
+        alertAttempts += 1
+        if let alertDelay { try await Task.sleep(for: alertDelay) }
+        try Task.checkCancellation()
+        if let color {
+            commands.append("alert \(color.red),\(color.green),\(color.blue) \(brightness)% \(bulb.label)")
+        } else {
+            commands.append("alert dark \(bulb.label)")
+        }
+    }
+
+    func delayAlerts(_ delay: Duration) { alertDelay = delay }
 
     func restore(_ snapshot: LightSnapshot) async throws {
         commands.append("restore \(snapshot.bulb.label)")

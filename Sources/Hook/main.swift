@@ -1,6 +1,6 @@
 import Foundation
 
-// Read Codex's stdin to EOF. Keep only the event name and turn identifiers.
+// Read Codex's stdin to EOF. Keep only the event name and correlation IDs.
 let input = FileHandle.standardInput
 let limit = 8 * 1024 * 1024
 var payload = Data()
